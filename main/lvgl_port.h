@@ -21,7 +21,10 @@ extern "C" {
  * LVGL related parameters, can be adjusted by users
  *
  */
-#if CONFIG_CANFLIGHT_BOARD_ELECROW_P4_10
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+#define LVGL_PORT_H_RES             (720)
+#define LVGL_PORT_V_RES             (720)
+#elif CONFIG_CANFLIGHT_BOARD_ELECROW_P4_10
 /* Elecrow CrowPanel Advanced 10.1: native landscape 1024x600, no rotation */
 #define LVGL_PORT_H_RES             (1024)
 #define LVGL_PORT_V_RES             (600)

@@ -3,7 +3,10 @@ set(PROJECT_VER "0.4.9")
 # Board-variant suffix: the 7B and Tab5 builds are not interchangeable with
 # the standard 800x480 binary, and the OTA handler refuses a mismatched
 # image based on this suffix.
-if(DEFINED SDKCONFIG AND SDKCONFIG MATCHES "elecrow10")
+if((DEFINED SDKCONFIG AND SDKCONFIG MATCHES "p4-86") OR
+   (DEFINED SDKCONFIG_DEFAULTS AND SDKCONFIG_DEFAULTS MATCHES "p4-86"))
+    set(PROJECT_VER "${PROJECT_VER}-p4-86")
+elseif(DEFINED SDKCONFIG AND SDKCONFIG MATCHES "elecrow10")
     set(PROJECT_VER "${PROJECT_VER}-elecrow10")
 elseif(DEFINED SDKCONFIG AND SDKCONFIG MATCHES "jc10v2")
     set(PROJECT_VER "${PROJECT_VER}-jc10-v2")

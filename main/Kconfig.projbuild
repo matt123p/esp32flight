@@ -180,6 +180,13 @@ menu "Example Configuration"
                     backlight PWM on GPIO31, ESP32-C6 for Wi-Fi over SDIO
                     (V1.1/V1.2 wiring, see sdkconfig.elecrow10). Beta.
 
+            config CANFLIGHT_BOARD_WAVESHARE_P4_86
+                bool "Waveshare ESP32-P4-86 Panel (720x720 MIPI-DSI)"
+                depends on IDF_TARGET_ESP32P4
+                help
+                    Square RGB565 panel with GT911 touch, PWM backlight,
+                    ES8311 speaker codec, and ESP32-C6 Wi-Fi over SDIO.
+
             config CANFLIGHT_BOARD_CROWPANEL_ADV70
                 bool "Elecrow CrowPanel Advance 7.0 (DIS02170A V1.2+, 800x480, 16 MB)"
                 help

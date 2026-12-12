@@ -205,7 +205,7 @@ Optional, with your own key: [FlightAware AeroAPI](https://www.flightaware.com/c
 
 ## Hardware
 
-Fourteen supported configurations, all running the same code. The Waveshare 800x480 family and the Guition share one auto-detecting binary; the rest are dedicated builds, every one of them a button on [the flasher](https://theqkash.github.io/esp32flight/) (the newest ports start on [the test-builds page](https://theqkash.github.io/esp32flight/beta.html) until the next release):
+The Waveshare 800x480 family and the Guition share one auto-detecting binary. The other boards use dedicated builds. Published builds are available on [the flasher](https://theqkash.github.io/esp32flight/) and [the test-builds page](https://theqkash.github.io/esp32flight/beta.html).
 
 - **Waveshare ESP32-S3-Touch-LCD-7** (7", the original target, ~$35): ESP32-S3, 16 MB flash, 8 MB PSRAM, 800x480 RGB (ST7262), GT911 touch. Printable case: [on Printables](https://www.printables.com/model/1425850-waveshare-esp32-s3-7inch-capacitive-touch-display).
 - **Waveshare ESP32-S3-Touch-LCD-4.3 / 4.3B / 5**: same pinout as the 7. Note: 4.3 units ship an 8 MB module (N8R8) - use the `-8mb` build (curated logo set, the rest fetched on demand from [esp32flight-logos](https://github.com/theqkash/esp32flight-logos)).
@@ -220,6 +220,7 @@ Fourteen supported configurations, all running the same code. The Waveshare 800x
 - **M5Stack Tab5** (5", 1280x720, ~$60): ESP32-P4 with Wi-Fi over its ESP32-C6, battery, the crispest screen of the fleet. All three display generations (ILI9881C, ST7123, ST7121) are auto-detected.
 - **Guition JC8012P4A1** (10.1", 800x1280, ESP32-P4, ~$40): the biggest screen of the fleet, Wi-Fi over its ESP32-C6, clean-room GSL3680 touch driver. Panel revision V1 hardware-confirmed; V2 (rear-case batch 2628+) has its own build awaiting a tester.
 - **Elecrow CrowPanel Advanced 10.1 ESP32-P4** (10.1", 1024x600): Wi-Fi over its ESP32-C6, GT911 touch, real backlight dimming. Hardware-confirmed on board revision V1.2 by its first owner, who also contributed fixes; V1.1 uses the same wiring, V1.0 does not.
+- **Waveshare ESP32-P4-86 Panel** (4", 720×720): 32 MB flash, GT911 touch, PWM backlight, and Wi-Fi over the onboard ESP32-C6. The ES8311 speaker plays a short chime for existing esp32flight alerts. See the source build below.
 
 ## Building from source
 
@@ -239,7 +240,27 @@ idf.py -p /dev/cu.usbmodemXXXX -b 230400 flash
 
 Subsequent updates can go over the air from the web panel (`build/esp32flight.bin`).
 
-The Android app builds from [`apkflight/`](apkflight/): `make` gives a desktop test build (SDL2 via Homebrew), `gradle assembleRelease` in `apkflight/android/` produces the APK. Native curl and mbedTLS are cross-compiled once with `apkflight/scripts/build_android_deps.sh`.
+The Android app builds from [`apkflight/`](apkflight/). Run `make` for a desktop test build (SDL2 via Homebrew) or `gradle assembleRelease` in `apkflight/android/` for the APK. Cross-compile native curl and mbedTLS once with `apkflight/scripts/build_android_deps.sh`.
+
+### Waveshare ESP32-P4-86 Panel
+
+This profile matches the engineering-sample P4 and GPIO32 backlight wiring in the working ESPHome audio test. From an ESP-IDF 5.5 terminal, build with the board defaults and a separate build directory. Use the P4's USB serial port in place of `PORT` (for example, `COM5` on Windows).
+
+```sh
+idf.py -B build-p4-86 -D IDF_TARGET=esp32p4 -D SDKCONFIG=build-p4-86/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.board.p4-86" build
+idf.py -B build-p4-86 -p PORT flash monitor
+```
+
+The first USB flash replaces the ESPHome firmware on the P4. Use `build-p4-86/esp32flight.bin` for subsequent updates through the esp32flight web panel.
+
+To set or change Wi-Fi over the USB-to-UART port, close any serial monitor and run the command below with your board's port. The script prompts for the network name and hides password entry. Use `--ssid` to supply the network name or `--open` for a network without a password. The board saves the credentials and restarts.
+
+```sh
+python tools/set_wifi.py --port COM6
+```
+
+Use the Python from your ESP-IDF environment, which includes PySerial. On Windows, the ESPHome ESP-IDF cache also provides Python if the system `python` command opens the Microsoft Store.
+
 </details>
 
 ## Support the project

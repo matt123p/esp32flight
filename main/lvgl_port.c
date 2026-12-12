@@ -362,12 +362,18 @@ void flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color
     const int offsety2 = area->y2; // End Y coordinate of the area to flush
 
     /* Just copy data from the color map to the RGB frame buffer */
-    esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
-
 #if CONFIG_IDF_TARGET_ESP32P4
     /* MIPI-DSI transfers run async over DMA2D; wait before LVGL reuses the
      * draw buffer */
-    tab5_lcd_wait_trans_done();
+    esp_err_t err = esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1,
+                                               offsetx2 + 1, offsety2 + 1, color_map);
+    if (err == ESP_OK) {
+        tab5_lcd_wait_trans_done();
+    } else {
+        ESP_LOGE(TAG, "DSI draw failed: %s", esp_err_to_name(err));
+    }
+#else
+    esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
 #endif
     lv_disp_flush_ready(drv); // Mark the display flush as complete
 }
@@ -416,8 +422,8 @@ static lv_disp_t *display_init(esp_lcd_panel_handle_t panel_handle)
 
     ESP_LOGD(TAG, "Register display driver to LVGL");
     lv_disp_drv_init(&disp_drv); // Initialize the display driver
-#if CONFIG_CANFLIGHT_BOARD_ELECROW_P4_10
-    /* native landscape panel: no software rotation */
+#if CONFIG_CANFLIGHT_BOARD_ELECROW_P4_10 || CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    /* Native panel and UI have the same orientation. */
     disp_drv.hor_res = LVGL_PORT_H_RES;
     disp_drv.ver_res = LVGL_PORT_V_RES;
 #elif CONFIG_IDF_TARGET_ESP32P4

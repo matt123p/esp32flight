@@ -7,6 +7,10 @@
 #include "esp_log.h"
 #include "http_util.h"
 #include "settings.h"
+#include "sdkconfig.h"
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+#include "p4_86_audio.h"
+#endif
 
 static const char *TAG = "notify";
 
@@ -15,6 +19,9 @@ void notify_send(const char *title, const char *message)
     const settings_t *cfg = settings_get();
 
     alertlog_append(title, message);
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    p4_86_audio_notify();
+#endif
 
     if (cfg->ntfy_topic[0] != '\0') {
         char url[96];

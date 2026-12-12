@@ -5655,9 +5655,9 @@ static void build_detail(lv_obj_t *scr)
     lv_obj_clear_flag(s_detail_content, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_detail_content, LV_OBJ_FLAG_HIDDEN);
 
-/* The app build, the P4 boards (1280x720/1280x800) and the 7B (1024x600,
- * #50) get the big type tier; the big fonts are only compiled for those. */
-#if defined(APKFLIGHT) || defined(CONFIG_IDF_TARGET_ESP32P4) || \
+/* The larger detail type needs room beside the logo and action buttons.
+ * The square P4 panel uses the compact tier. */
+#if defined(APKFLIGHT) || (defined(CONFIG_IDF_TARGET_ESP32P4) && !CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86) || \
     defined(CONFIG_CANFLIGHT_BOARD_WAVESHARE_7B)
     /* The 7B's 600 px leave only 120 px of vertical slack below the
      * 432 px design block, short of the 160 the P4 panels clear, but the

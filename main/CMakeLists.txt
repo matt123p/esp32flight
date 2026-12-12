@@ -1,6 +1,9 @@
 # Board bring-up is per chip: the S3 boards (Waveshare/Guition) share the RGB
-# port with runtime autodetect, the ESP32-P4 (M5Stack Tab5) has a MIPI-DSI port.
-if(CONFIG_CANFLIGHT_BOARD_JC8012P4A1)
+# port with runtime autodetect, while the ESP32-P4 boards use MIPI-DSI.
+if(CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86)
+    set(BOARD_PORT_SRC "p4_86_lcd_port.c" "p4_86_audio.c" "serial_wifi.c")
+    set(BOARD_PORT_REQUIRES esp_driver_i2s esp_driver_uart)
+elseif(CONFIG_CANFLIGHT_BOARD_JC8012P4A1)
     set(BOARD_PORT_SRC "jc10_lcd_port.c" "jc10/esp_lcd_touch_gsl3680.c")
 elseif(CONFIG_CANFLIGHT_BOARD_ELECROW_P4_10)
     set(BOARD_PORT_SRC "elecrow10_lcd_port.c")
@@ -74,6 +77,7 @@ idf_component_register(
     INCLUDE_DIRS "." ${BOARD_PORT_INC} "tab5"
     EMBED_TXTFILES "../assets/types.tsv"
     REQUIRES esp_wifi esp_http_client esp_http_server esp-tls nvs_flash json spiffs esp_netif app_update mqtt
+    PRIV_REQUIRES ${BOARD_PORT_REQUIRES}
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE LV_LVGL_H_INCLUDE_SIMPLE=1)

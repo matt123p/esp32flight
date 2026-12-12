@@ -20,6 +20,9 @@
 #include "ui_map.h"
 #include "web_server.h"
 #include "wifi_mgr.h"
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+#include "serial_wifi.h"
+#endif
 
 static const char *TAG = "canflight";
 
@@ -60,6 +63,10 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
     settings_load();
+
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    serial_wifi_start();
+#endif
 
     ESP_ERROR_CHECK(waveshare_esp32_s3_rgb_lcd_init());
 

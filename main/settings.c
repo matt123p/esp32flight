@@ -15,6 +15,33 @@ static const char *NVS_NS = "canflight";
 
 static settings_t s_settings;
 
+typedef struct {
+    char ssid[sizeof(s_settings.wifi_ssid)];
+    char password[sizeof(s_settings.wifi_pass)];
+} wifi_credentials_t;
+
+static esp_err_t write_wifi(nvs_handle_t h, const char *ssid, const char *password)
+{
+    wifi_credentials_t wifi = { 0 };
+    if (strlcpy(wifi.ssid, ssid, sizeof(wifi.ssid)) >= sizeof(wifi.ssid) ||
+        strlcpy(wifi.password, password, sizeof(wifi.password)) >= sizeof(wifi.password)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return nvs_set_blob(h, "wifi", &wifi, sizeof(wifi));
+}
+
+esp_err_t settings_save_wifi(const char *ssid, const char *password)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+
+    err = write_wifi(h, ssid, password);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
 settings_t *settings_get(void)
 {
     return &s_settings;
@@ -111,8 +138,17 @@ void settings_load(void)
         return;
     }
 
-    get_str(h, "ssid", s_settings.wifi_ssid, sizeof(s_settings.wifi_ssid));
-    get_str(h, "pass", s_settings.wifi_pass, sizeof(s_settings.wifi_pass));
+    wifi_credentials_t wifi;
+    size_t wifi_size = sizeof(wifi);
+    if (nvs_get_blob(h, "wifi", &wifi, &wifi_size) == ESP_OK && wifi_size == sizeof(wifi) &&
+        wifi.ssid[sizeof(wifi.ssid) - 1] == '\0' &&
+        wifi.password[sizeof(wifi.password) - 1] == '\0') {
+        strlcpy(s_settings.wifi_ssid, wifi.ssid, sizeof(s_settings.wifi_ssid));
+        strlcpy(s_settings.wifi_pass, wifi.password, sizeof(s_settings.wifi_pass));
+    } else {
+        get_str(h, "ssid", s_settings.wifi_ssid, sizeof(s_settings.wifi_ssid));
+        get_str(h, "pass", s_settings.wifi_pass, sizeof(s_settings.wifi_pass));
+    }
 
     uint8_t fixed = 0;
     if (nvs_get_u8(h, "fixed_loc", &fixed) == ESP_OK) {
@@ -360,7 +396,13 @@ esp_err_t settings_save(void)
         return err;
     }
 
+    err = write_wifi(h, s_settings.wifi_ssid, s_settings.wifi_pass);
+    if (err != ESP_OK) {
+        nvs_close(h);
+        return err;
+    }
     char coord[24];
+    /* Keep the legacy keys readable by earlier firmware versions. */
     nvs_set_str(h, "ssid", s_settings.wifi_ssid);
     nvs_set_str(h, "pass", s_settings.wifi_pass);
     nvs_set_u8(h, "fixed_loc", s_settings.use_fixed_loc ? 1 : 0);

@@ -102,6 +102,7 @@ void settings_load(void);
 
 /* Persist current contents of settings_get() to NVS. */
 esp_err_t settings_save(void);
+esp_err_t settings_save_wifi(const char *ssid, const char *password);
 
 /* Persist only the FlightAware usage counter (fa_used/fa_month); cheap
  * enough to run on every billed call. */
