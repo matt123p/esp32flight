@@ -27,6 +27,11 @@ void tilemap_init(void);
  * caller resets its busy flag exactly like a failed task spawn. */
 typedef void (*tile_job_fn)(void);
 bool tilemap_worker_submit(tile_job_fn job);
+/* Prefer direct input over prefetch. Supersede stops an obsolete render
+ * between tiles, leaving its caller responsible for the latest viewport. */
+bool tilemap_submit_visible(tile_job_fn job);
+void tilemap_supersede(tile_job_fn job);
+void tilemap_begin_view(void);
 
 /* Compose a view around the bbox into dst (RGB565, dst_w x dst_h).
  * Returns false when tiles could not be fetched (offline etc.). */

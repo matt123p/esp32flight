@@ -1,4 +1,6 @@
+#include "ui.h"
 #include "ui_map.h"
+#include "esp_log.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -69,8 +71,11 @@ static uint16_t     *s_tiles;
 static lv_img_dsc_t  s_tiles_dsc;
 static tile_view_t   s_view;
 static bool          s_view_ok;
-static volatile bool s_tiles_busy;
-static int           s_generation;   /* bumped each open/close */
+static bool s_tiles_busy;
+static unsigned s_generation; /* every viewport change, protected by LVGL */
+static double s_bounds[4];
+static lv_obj_t *s_bitmap, *s_trail, *s_lines[2], *s_pins[2], *s_codes[2], *s_plane;
+static double s_path_lat[PATH_PTS], s_path_lon[PATH_PTS];
 
 /* manual pan/zoom state (reset on each open) */
 static double s_zoom_mul = 1.0;
@@ -78,21 +83,25 @@ static double s_pan_dlat, s_pan_dlon;
 static double s_base_clat, s_base_clon;   /* route-box center before pan */
 static double s_half_lat, s_half_lon;   /* current view half-spans */
 
+static void map_tiles_job(void);
+
 static void close_cb(lv_event_t *e)
 {
     if (s_overlay != NULL) {
         lv_obj_del(s_overlay);
         s_overlay = NULL;
         s_generation++;
+        tilemap_supersede(map_tiles_job);
         /* give the 768 KB tile canvas back unless a worker still paints */
         if (!s_tiles_busy && s_tiles != NULL) {
             free(s_tiles);
             s_tiles = NULL;
             s_view_ok = false;
         }
-        /* and the ~1 MB decoded world fallback; the small one stays */
+#if !CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
         free(s_map_data);
         s_map_data = NULL;
+#endif
     }
 }
 
@@ -203,16 +212,20 @@ static lv_obj_t *marker(lv_obj_t *parent, lv_coord_t x, lv_coord_t y, int d, lv_
     return m;
 }
 
-static void code_label(lv_obj_t *parent, lv_coord_t x, lv_coord_t y,
+static void code_label(int idx, lv_coord_t x, lv_coord_t y,
                        const char *text, lv_color_t color)
 {
-    lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, UIFONT(&font_pl_14, &font_pl_8), 0);
-    lv_obj_set_style_text_color(l, color, 0);
-    lv_obj_set_style_bg_color(l, COL_BG, 0);
-    lv_obj_set_style_bg_opa(l, LV_OPA_70, 0);
-    lv_obj_set_style_pad_hor(l, UISX(4), 0);
-    lv_label_set_text(l, text);
+    lv_obj_t *l = s_codes[idx];
+    if (!l) {
+        l = lv_label_create(s_overlay);
+        lv_obj_set_style_text_font(l, UIFONT(&font_pl_14, &font_pl_8), 0);
+        lv_obj_set_style_text_color(l, color, 0);
+        lv_obj_set_style_bg_color(l, COL_BG, 0);
+        lv_obj_set_style_bg_opa(l, LV_OPA_70, 0);
+        lv_obj_set_style_pad_hor(l, UISX(4), 0);
+        lv_label_set_text(l, text);
+        s_codes[idx] = l;
+    }
     /* keep on screen */
     if (x > MAP_W - 70) {
         x = MAP_W - 70;
@@ -226,16 +239,19 @@ static void code_label(lv_obj_t *parent, lv_coord_t x, lv_coord_t y,
     lv_obj_set_pos(l, x, y);
 }
 
-static void map_tiles_job(void);
+static void update_bounds(void);
 
 static void spawn_tiles(void)
 {
-    if (!s_tiles_busy) {
-        s_tiles_busy = true;
-        if (!tilemap_worker_submit(map_tiles_job)) {
-            s_tiles_busy = false;
-        }
+    update_bounds();
+    s_generation++;
+    if (s_tiles_busy) {
+        tilemap_supersede(map_tiles_job);
+        return;
     }
+    ui_yield_ambient_prefetch();
+    s_tiles_busy = tilemap_submit_visible(map_tiles_job);
+    if (!s_tiles_busy) ESP_LOGW("map", "tile worker queue full");
 }
 
 static void zoom_cb(lv_event_t *e)
@@ -277,6 +293,122 @@ static void pan_gesture_cb(lv_event_t *e)
     spawn_tiles();
 }
 
+static void update_map_objects(void)
+{
+    const aircraft_t *ac = &s_ac;
+    const route_info_t *rt = &s_rt;
+    bool have_route = s_have_route;
+    /* Map: tile view when rendered, bundled world map otherwise */
+    const lv_img_dsc_t *map = s_view_ok ? &s_tiles_dsc : ui_map_get_image();
+    if (map != NULL) {
+        lv_obj_t *img = s_bitmap;
+        lv_img_set_src(img, map);
+        if (s_view_ok) {
+            lv_img_set_zoom(img, LV_IMG_ZOOM_NONE);
+            lv_obj_set_pos(img, 0, MAP_Y);
+        } else {
+            lv_img_set_zoom(img, (uint16_t)(world_scale() * 256.0f + 0.5f));
+            lv_obj_set_pos(img, (MAP_W - WORLD_W) / 2,
+                                MAP_Y + (MAP_H - WORLD_H) / 2);
+        }
+    }
+
+    lv_coord_t x, y;
+
+    /* breadcrumb trail colored by recorded FR24 altitude gradient */
+    static float tlat[TRAIL_LEN], tlon[TRAIL_LEN];
+    int tn = trails_get_alt(ac->hex, tlat, tlon, s_trail_alt, TRAIL_LEN);
+    lv_obj_add_flag(s_trail, LV_OBJ_FLAG_HIDDEN);
+    if (tn >= 2) {
+        int n = 0;
+        for (int k = 0; k < tn; k++) {
+            project(tlat[k], tlon[k], &x, &y);
+            if (n > 0 && abs(x - s_trail_pts[n - 1].x) > MAP_W / 2) {
+                n = 0;
+            }
+            s_trail_pts[n].x = x;
+            s_trail_pts[n].y = y;
+            s_trail_alt[n] = s_trail_alt[k];
+            n++;
+        }
+        if (n >= 2) {
+            s_trail_gfx.pts = s_trail_pts;
+            s_trail_gfx.alt_hft = s_trail_alt;
+            trail_gfx_update(s_trail, &s_trail_gfx, (uint8_t)n, 3, LV_OPA_COVER);
+        }
+    }
+
+    if (have_route) {
+        /* Great-circle path, split where it crosses the antimeridian */
+        double prev_lon = 0;
+        int split = PATH_PTS;
+        for (int i = 0; i < PATH_PTS; i++) {
+            if (!s_lines[0]) {
+                geo_gc_point(rt->origin.lat, rt->origin.lon,
+                             rt->destination.lat, rt->destination.lon,
+                             (double)i / (PATH_PTS - 1), &s_path_lat[i], &s_path_lon[i]);
+            }
+            double lat = s_path_lat[i], lon = s_path_lon[i];
+            if (i > 0 && split == PATH_PTS && fabs(lon - prev_lon) > 180.0) {
+                split = i;
+            }
+            prev_lon = lon;
+            project(lat, lon, &x, &y);
+            s_path[i].x = x;
+            s_path[i].y = y;
+        }
+        if (!s_lines[0]) {
+            for (int i = 0; i < 2; i++) {
+                s_lines[i] = lv_line_create(s_overlay);
+                lv_obj_set_style_line_width(s_lines[i], 3, 0);
+                lv_obj_set_style_line_color(s_lines[i], COL_ACCENT, 0);
+                lv_obj_set_style_line_rounded(s_lines[i], true, 0);
+            }
+            if (split == PATH_PTS) lv_obj_add_flag(s_lines[1], LV_OBJ_FLAG_HIDDEN);
+        }
+        lv_line_set_points(s_lines[0], s_path, split);
+        if (split < PATH_PTS) lv_line_set_points(s_lines[1], &s_path[split], PATH_PTS - split);
+
+        /* Markers + labels */
+        project(rt->origin.lat, rt->origin.lon, &x, &y);
+        if (!s_pins[0]) s_pins[0] = marker(s_overlay, x, y, 12, COL_ORIG);
+        else lv_obj_set_pos(s_pins[0], x - 6, y - 6);
+        code_label(0, x + 8, y - 24,
+                   rt->origin.iata[0] ? rt->origin.iata : rt->origin.icao, COL_ORIG);
+
+        project(rt->destination.lat, rt->destination.lon, &x, &y);
+        if (!s_pins[1]) s_pins[1] = marker(s_overlay, x, y, 12, COL_DEST);
+        else lv_obj_set_pos(s_pins[1], x - 6, y - 6);
+        code_label(1, x + 8, y - 24,
+                   rt->destination.iata[0] ? rt->destination.iata : rt->destination.icao, COL_DEST);
+    }
+
+    if (ac->has_pos) {
+        project(ac->lat, ac->lon, &x, &y);
+        if (!s_plane) {
+            lv_obj_t *pl = s_plane = lv_img_create(s_overlay);
+            lv_img_set_zoom(pl, UIZOOM(256));
+            switch (flight_sprite(&s_ac)) {
+            case FSPR_HELI:    lv_img_set_src(pl, &img_heli); break;
+            case FSPR_SMALL:   lv_img_set_src(pl, &img_small); break;
+            case FSPR_MIL:     lv_img_set_src(pl, &img_mil); break;
+            case FSPR_GLIDER:  lv_img_set_src(pl, &img_glider); break;
+            case FSPR_BALLOON: lv_img_set_src(pl, &img_balloon); break;
+            case FSPR_DRONE:   lv_img_set_src(pl, &img_drone); break;
+            default:           lv_img_set_src(pl, &img_plane); break;
+            }
+            lv_obj_set_style_img_recolor(pl, alt_color(ac->alt_baro_ft, ac->on_ground), 0);
+            lv_obj_set_style_img_recolor_opa(pl, LV_OPA_COVER, 0);
+            lv_img_set_angle(pl, (int)(ac->track_deg * 10));
+        }
+        lv_obj_set_pos(s_plane, x - 14, y - 14);   /* UIZOOM keeps the 28px box */
+        if (!have_route) {
+            code_label(0, x + 8, y - 24,
+                       ac->callsign[0] ? ac->callsign : ac->hex, COL_PLANE);
+        }
+    }
+}
+
 static void build_content(void)
 {
     const aircraft_t *ac = &s_ac;
@@ -310,109 +442,12 @@ static void build_content(void)
     lv_label_set_text(xl, LV_SYMBOL_CLOSE);
     lv_obj_center(xl);
 
-    /* Map: tile view when rendered, bundled world map otherwise */
-    const lv_img_dsc_t *map = s_view_ok ? &s_tiles_dsc : ui_map_get_image();
-    if (map != NULL) {
-        lv_obj_t *img = lv_img_create(s_overlay);
-        lv_img_set_src(img, map);
-        if (s_view_ok) {
-            lv_obj_set_pos(img, 0, MAP_Y);
-        } else {
-            lv_img_set_zoom(img, (uint16_t)(world_scale() * 256.0f + 0.5f));
-            lv_obj_set_pos(img, (MAP_W - WORLD_W) / 2,
-                                MAP_Y + (MAP_H - WORLD_H) / 2);
-        }
-    }
-
-    lv_coord_t x, y;
-
-    /* breadcrumb trail colored by recorded FR24 altitude gradient */
-    static float tlat[TRAIL_LEN], tlon[TRAIL_LEN];
-    int tn = trails_get_alt(ac->hex, tlat, tlon, s_trail_alt, TRAIL_LEN);
-    if (tn >= 2) {
-        int n = 0;
-        for (int k = 0; k < tn; k++) {
-            project(tlat[k], tlon[k], &x, &y);
-            if (n > 0 && abs(x - s_trail_pts[n - 1].x) > MAP_W / 2) {
-                n = 0;
-            }
-            s_trail_pts[n].x = x;
-            s_trail_pts[n].y = y;
-            s_trail_alt[n] = s_trail_alt[k];
-            n++;
-        }
-        if (n >= 2) {
-            s_trail_gfx.pts = s_trail_pts;
-            s_trail_gfx.alt_hft = s_trail_alt;
-            lv_obj_t *trail = trail_gfx_create(s_overlay, &s_trail_gfx);
-            trail_gfx_update(trail, &s_trail_gfx, (uint8_t)n, 3, LV_OPA_COVER);
-        }
-    }
-
-    if (have_route) {
-        /* Great-circle path, split where it crosses the antimeridian */
-        double prev_lon = 0;
-        int split = PATH_PTS;
-        for (int i = 0; i < PATH_PTS; i++) {
-            double lat, lon;
-            geo_gc_point(rt->origin.lat, rt->origin.lon,
-                         rt->destination.lat, rt->destination.lon,
-                         (double)i / (PATH_PTS - 1), &lat, &lon);
-            if (i > 0 && split == PATH_PTS && fabs(lon - prev_lon) > 180.0) {
-                split = i;
-            }
-            prev_lon = lon;
-            project(lat, lon, &x, &y);
-            s_path[i].x = x;
-            s_path[i].y = y;
-        }
-        lv_obj_t *line = lv_line_create(s_overlay);
-        lv_line_set_points(line, s_path, split);
-        if (split < PATH_PTS) {
-            lv_obj_t *line2 = lv_line_create(s_overlay);
-            lv_line_set_points(line2, &s_path[split], PATH_PTS - split);
-            lv_obj_set_style_line_width(line2, 3, 0);
-            lv_obj_set_style_line_color(line2, COL_ACCENT, 0);
-            lv_obj_set_style_line_rounded(line2, true, 0);
-        }
-        lv_obj_set_style_line_width(line, 3, 0);
-        lv_obj_set_style_line_color(line, COL_ACCENT, 0);
-        lv_obj_set_style_line_rounded(line, true, 0);
-
-        /* Markers + labels */
-        project(rt->origin.lat, rt->origin.lon, &x, &y);
-        marker(s_overlay, x, y, 12, COL_ORIG);
-        code_label(s_overlay, x + 8, y - 24,
-                   rt->origin.iata[0] ? rt->origin.iata : rt->origin.icao, COL_ORIG);
-
-        project(rt->destination.lat, rt->destination.lon, &x, &y);
-        marker(s_overlay, x, y, 12, COL_DEST);
-        code_label(s_overlay, x + 8, y - 24,
-                   rt->destination.iata[0] ? rt->destination.iata : rt->destination.icao, COL_DEST);
-    }
-
-    if (ac->has_pos) {
-        project(ac->lat, ac->lon, &x, &y);
-        lv_obj_t *pl = lv_img_create(s_overlay);
-        lv_img_set_zoom(pl, UIZOOM(256));
-        switch (flight_sprite(&s_ac)) {
-        case FSPR_HELI:    lv_img_set_src(pl, &img_heli); break;
-        case FSPR_SMALL:   lv_img_set_src(pl, &img_small); break;
-        case FSPR_MIL:     lv_img_set_src(pl, &img_mil); break;
-        case FSPR_GLIDER:  lv_img_set_src(pl, &img_glider); break;
-        case FSPR_BALLOON: lv_img_set_src(pl, &img_balloon); break;
-        case FSPR_DRONE:   lv_img_set_src(pl, &img_drone); break;
-        default:           lv_img_set_src(pl, &img_plane); break;
-        }
-        lv_obj_set_style_img_recolor(pl, alt_color(ac->alt_baro_ft, ac->on_ground), 0);
-        lv_obj_set_style_img_recolor_opa(pl, LV_OPA_COVER, 0);
-        lv_img_set_angle(pl, (int)(ac->track_deg * 10));
-        lv_obj_set_pos(pl, x - 14, y - 14);   /* UIZOOM keeps the 28px box */
-        if (!have_route) {
-            code_label(s_overlay, x + 8, y - 24,
-                       ac->callsign[0] ? ac->callsign : ac->hex, COL_PLANE);
-        }
-    }
+    s_codes[0] = s_codes[1] = s_pins[0] = s_pins[1] = NULL;
+    s_lines[0] = s_lines[1] = s_plane = NULL;
+    s_bitmap = lv_img_create(s_overlay);
+    s_trail = trail_gfx_create(s_overlay, &s_trail_gfx);
+    lv_obj_add_flag(s_trail, LV_OBJ_FLAG_HIDDEN);
+    update_map_objects();
 
     /* Footer */
     char foot[200];
@@ -467,10 +502,8 @@ static void build_content(void)
     lv_obj_align(attr, LV_ALIGN_BOTTOM_RIGHT, -UISX(12), -UISY(4));
 }
 
-static void map_tiles_job(void)
+static void update_bounds(void)
 {
-    int gen = s_generation;   /* snapshot; a reopen bumps it and re-queues */
-
     double latmin, latmax, lonmin, lonmax;
     if (s_have_route) {
         latmin = latmax = s_rt.origin.lat;
@@ -490,7 +523,6 @@ static void map_tiles_job(void)
         lonmin = s_ac.lon - 2.0;
         lonmax = s_ac.lon + 2.0;
     } else {
-        s_tiles_busy = false;
         return;
     }
     double mlat = (latmax - latmin) * 0.15 + 0.4;
@@ -516,39 +548,64 @@ static void map_tiles_job(void)
         s_half_lon = hlon;
     }
 
-    if (s_tiles == NULL) {
-        s_tiles = heap_caps_malloc(MAP_W * MAP_H * 2, MALLOC_CAP_SPIRAM);
-    }
-    tile_view_t view;
-    bool ok = s_tiles != NULL &&
-              tilemap_render(s_tiles, MAP_W, MAP_H,
-                             latmin - mlat, latmax + mlat,
-                             lonmin - mlon, lonmax + mlon, &view);
+    s_bounds[0] = latmin;
+    s_bounds[1] = latmax;
+    s_bounds[2] = lonmin;
+    s_bounds[3] = lonmax;
+}
 
-    if (lvgl_port_lock(-1)) {
-        if (ok && s_overlay != NULL && gen == s_generation) {
-            s_view = view;
-            s_view_ok = true;
-            s_tiles_dsc.header.always_zero = 0;
-            s_tiles_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
-            s_tiles_dsc.header.w = MAP_W;
-            s_tiles_dsc.header.h = MAP_H;
-            s_tiles_dsc.data = (const uint8_t *)s_tiles;
-            s_tiles_dsc.data_size = MAP_W * MAP_H * 2;
-            lv_obj_clean(s_overlay);
-            build_content();
+static void map_tiles_job(void)
+{
+    if (!lvgl_port_lock(-1)) return;
+    if (!s_overlay || (!s_have_route && !s_ac.has_pos)) {
+        if (!s_overlay) {
+            free(s_tiles);
+            s_tiles = NULL;
+            s_view_ok = false;
         }
-        lvgl_port_unlock();
-    }
-    /* if the overlay was reopened for another flight while we rendered,
-     * render again for the current one */
-    if (s_overlay != NULL && gen != s_generation) {
-        if (!tilemap_worker_submit(map_tiles_job)) {
-            s_tiles_busy = false;
-        }
-    } else {
         s_tiles_busy = false;
+        lvgl_port_unlock();
+        return;
     }
+    tilemap_begin_view();
+    unsigned gen = s_generation;
+    double b[4];
+    memcpy(b, s_bounds, sizeof(b));
+    int w = MAP_W, h = MAP_H;
+    uint16_t *back = NULL;
+#if !CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    /* Retain the original single-canvas memory budget on smaller panels. */
+    back = s_tiles;
+#endif
+    lvgl_port_unlock();
+
+    if (!back) back = heap_caps_malloc((size_t)w * h * 2, MALLOC_CAP_SPIRAM);
+    tile_view_t view;
+    bool ok = back && tilemap_render(back, w, h, b[0], b[1], b[2], b[3], &view);
+
+    if (!lvgl_port_lock(-1)) return;
+    if (ok && s_overlay && gen == s_generation) {
+        uint16_t *old = s_tiles;
+        s_tiles = back;
+        back = old;
+        s_view = view;
+        s_view_ok = true;
+        s_tiles_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+        s_tiles_dsc.header.w = w;
+        s_tiles_dsc.header.h = h;
+        s_tiles_dsc.data = (const uint8_t *)s_tiles;
+        s_tiles_dsc.data_size = (size_t)w * h * 2;
+        update_map_objects();
+    }
+    if (back == s_tiles) back = NULL;
+    if (!s_overlay) {
+        free(s_tiles);
+        s_tiles = NULL;
+    }
+    s_tiles_busy = false;
+    if (s_overlay && gen != s_generation) spawn_tiles();
+    lvgl_port_unlock();
+    free(back);
 }
 
 void ui_map_open(const aircraft_t *ac, const route_info_t *rt)

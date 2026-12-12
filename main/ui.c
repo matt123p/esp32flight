@@ -47,6 +47,12 @@
 #include "esp_log.h"
 #include "waveshare_rgb_lcd_port.h"
 
+/* LVGL 8 invalidates the whole widget even when HIDDEN was already clear. */
+static inline void show_if_hidden(lv_obj_t *obj)
+{
+    if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+}
+
 #define LIST_W        UISX(310)
 #define HEADER_H      UISY(48)
 #define MAX_SHOWN     40
@@ -208,6 +214,7 @@ static char          s_emb_want_key[24];  /* key currently being rendered */
 static volatile bool s_emb_busy;
 static double        s_emb_bbox[4];       /* latmin, latmax, lonmin, lonmax */
 static lv_timer_t   *s_emb_reveal_timer;  /* 5 s world-map preview -> zoomed route reveal */
+static bool          s_auto_cycle;
 static int64_t       s_emb_world_ms;      /* when current flight's world-map preview started */
 static bool          s_emb_ready;         /* zoomed tiles rendered, awaiting reveal */
 static tile_view_t   s_emb_pending_view;
@@ -564,8 +571,7 @@ static tile_view_t s_amb_view;
 static bool s_amb_view_ok;
 static int  s_amb_missing;   /* tiles absent from the current ambient render */
 static lv_obj_t *s_amb_note;  /* first-entry loading-map hint */
-static volatile bool s_amb_busy;
-static char s_amb_key[48];
+static bool s_amb_busy;
 static double s_amb_bbox[4];
 static int64_t s_amb_last_try;
 static float s_amb_scale = 1.0f;   /* upscale so the radius circle fills the height */
@@ -684,6 +690,11 @@ static int64_t       s_radar_done_ms;      /* last render, for the rain recompos
 static int           s_radar_missing;
 static char          s_radar_want[48];
 static double        s_radar_bbox[4];
+static double        s_displayed_east;
+static unsigned      s_radar_generation;
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+static uint16_t *s_tile_scratch;  /* shared by serial radar and route jobs */
+#endif
 static double        s_home_lat, s_home_lon;
 static bool          s_home_ok;
 
@@ -849,9 +860,17 @@ static void render_list_rows(void);
 
 /* Logos load asynchronously in a worker; repaint the affected panels as
  * soon as a batch lands instead of waiting for the next data cycle. */
+static void refresh_logos(void);
 static void logo_tick_cb(lv_timer_t *t)
 {
     static uint32_t s_last_gen;
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    static uint32_t last_flags;
+    if (last_flags != flags_generation()) {
+        last_flags = flags_generation();
+        if (!s_amb && s_view_mode == VIEW_DETAIL) render_detail();
+    }
+#endif
     uint32_t gen = logos_generation();
     if (gen == s_last_gen) {
         return;
@@ -860,8 +879,7 @@ static void logo_tick_cb(lv_timer_t *t)
     if (s_amb != NULL) {
         return;   /* covered by the screensaver; amb_close re-renders */
     }
-    render_list_rows();
-    render_right();
+    refresh_logos();
 }
 
 static void clock_timer_cb(lv_timer_t *t)
@@ -946,7 +964,7 @@ static void ship_popup_show(const ship_t *sh)
              (double)sh->sog_kt, (int)sh->cog_deg, lang_compass((int)sh->cog_deg),
              (double)sh->dist_km, (unsigned long)sh->mmsi, sh->lat, sh->lon);
     lv_label_set_text(s_ship_pop_info, info);
-    lv_obj_clear_flag(s_ship_pop, LV_OBJ_FLAG_HIDDEN);
+    show_if_hidden(s_ship_pop);
     lv_obj_move_foreground(s_ship_pop);
 }
 
@@ -1031,7 +1049,9 @@ static void cycle_timer_cb(lv_timer_t *t)
     s_selected = (s_selected + 1) % s_shown_count;
     strlcpy(s_selected_hex, s_shown[s_selected].ac.hex, sizeof(s_selected_hex));
     render_list_selection();
+    s_auto_cycle = true;
     render_right();
+    s_auto_cycle = false;
     /* keep the cycled aircraft visible in the list */
     int row = row_of_shown(s_selected);
     if (row >= 0) {
@@ -1040,6 +1060,7 @@ static void cycle_timer_cb(lv_timer_t *t)
 }
 
 static void emb_release(void);
+static void emb_reveal_apply(void);
 
 static int view_step(int from, int dir);
 
@@ -1062,7 +1083,7 @@ static void apply_view(int mode)
 
     switch (s_view_mode) {
     case VIEW_MAP:
-        lv_obj_clear_flag(s_map_panel, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_map_panel);
         lv_label_set_text(s_mode_btn_label, LV_SYMBOL_GPS);   /* next: radar */
         lv_timer_set_period(s_cycle_timer, CYCLE_MAP_MS);
         lv_timer_resume(s_cycle_timer);
@@ -1072,19 +1093,19 @@ static void apply_view(int mode)
         s_radar_bub_off = true;
         s_radar_ext_hex[0] = '\0';
         s_radar_apt_icao[0] = '\0';
-        lv_obj_clear_flag(s_radar_panel, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_radar_panel);
         lv_label_set_text(s_mode_btn_label, LV_SYMBOL_BARS);  /* next: stats */
         lv_timer_set_period(s_cycle_timer, CYCLE_MS);
         lv_timer_resume(s_cycle_timer);
         lv_timer_reset(s_cycle_timer);
         break;
     case VIEW_STATS:
-        lv_obj_clear_flag(s_stats_panel, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_stats_panel);
         lv_label_set_text(s_mode_btn_label, LV_SYMBOL_EYE_OPEN);  /* next: retro */
         lv_timer_pause(s_cycle_timer);
         break;
     case VIEW_RETRO:
-        lv_obj_clear_flag(s_retro_panel, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_retro_panel);
         if (s_retro_timer != NULL) {
             lv_timer_resume(s_retro_timer);
         }
@@ -1092,7 +1113,7 @@ static void apply_view(int mode)
         lv_timer_pause(s_cycle_timer);
         break;
     default:
-        lv_obj_clear_flag(s_detail_panel, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_detail_panel);
         lv_label_set_text(s_mode_btn_label, LV_SYMBOL_LOOP);  /* next: auto map */
         lv_timer_pause(s_cycle_timer);
         break;
@@ -1144,18 +1165,12 @@ void ui_set_list_mode(int mode)
 
 static void emb_release(void)
 {
-    /* The route-map canvas is allocated once at boot and has to stay:
-     * nothing reallocates it, so freeing it here left the route map
-     * blank for the rest of the session after the first time the view
-     * was left (#69). Only forget what it shows. */
+    /* A reveal timer will not fire after leaving this view. Publish the
+     * finished frame while hidden so returning to this flight is instant. */
     if (s_emb_reveal_timer != NULL) {
         lv_timer_pause(s_emb_reveal_timer);
     }
-    s_emb_ready = false;
-    if (!s_emb_busy) {
-        s_emb_view_ok = false;
-        s_emb_key[0] = '\0';
-    }
+    if (s_emb_ready) emb_reveal_apply();
 }
 
 void ui_set_view(int mode)
@@ -1435,11 +1450,13 @@ static void project_emb(double lat, double lon, lv_coord_t *x, lv_coord_t *y)
  * tilemap mutex, so one borrow at a time is guaranteed. */
 static uint16_t *amb_canvas_borrow(void)
 {
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    if (s_tile_scratch) return s_tile_scratch;
+#endif
     if (s_amb != NULL || s_amb_tiles == NULL) {
         return NULL;   /* screensaver on screen (or no canvas): not lendable */
     }
     s_amb_view_ok = false;   /* kept frame is about to be scribbled over */
-    s_amb_key[0] = '\0';
     return s_amb_tiles;
 }
 
@@ -1494,13 +1511,24 @@ static void emb_reveal_cb(lv_timer_t *t)
     }
 }
 
+static unsigned s_emb_generation;
+
+static void amb_tiles_job(void);
+void ui_yield_ambient_prefetch(void)
+{
+    if (!s_amb && s_amb_busy) tilemap_supersede(amb_tiles_job);
+}
+
 static void emb_tiles_job(void)
 {
+    unsigned generation;
     char key[24];
     double b[4];
     uint16_t *scratch = NULL;
     bool in_place = false;
     if (lvgl_port_lock(-1)) {
+        tilemap_begin_view();
+        generation = s_emb_generation;
         strlcpy(key, s_emb_want_key, sizeof(key));
         memcpy(b, s_emb_bbox, sizeof(b));
         scratch = amb_canvas_borrow();
@@ -1520,7 +1548,7 @@ static void emb_tiles_job(void)
                              b[0], b[1], b[2], b[3], &view);
 
     if (lvgl_port_lock(-1)) {
-        bool stale = strcmp(key, s_emb_want_key) != 0;
+        bool stale = generation != s_emb_generation;
         if (ok && !stale) {
             if (s_emb_view_ok && strcmp(key, s_emb_key) == 0 &&
                 view.missing > s_emb_missing) {
@@ -1557,6 +1585,8 @@ static void emb_tiles_job(void)
             } else if (stale) {
                 render_map_panel();
             }
+        } else if (ok) {
+            emb_reveal_apply();
         }
         lvgl_port_unlock();
     } else {
@@ -1582,13 +1612,14 @@ static void emb_tiles_want(const aircraft_t *ac, const route_info_t *rt)
         return;
     }
 
-    /* show bundled world map for 5 s while zoomed route/rain tiles load */
+    /* Show the overview while zoomed route/rain tiles load. */
     if (s_emb_reveal_timer != NULL) {
         lv_timer_pause(s_emb_reveal_timer);
     }
     s_emb_ready = false;
     s_emb_view_ok = false;
-    s_emb_world_ms = esp_timer_get_time() / 1000;
+    /* Manual selections reveal the local map as soon as it is ready. */
+    s_emb_world_ms = esp_timer_get_time() / 1000 - (s_auto_cycle ? 0 : EMB_WORLD_MS);
     const lv_img_dsc_t *fallback = ui_map_get_image_small();
     if (fallback != NULL) {
         lv_img_set_src(s_emb_img, fallback);
@@ -1626,10 +1657,14 @@ static void emb_tiles_want(const aircraft_t *ac, const route_info_t *rt)
     s_emb_bbox[2] = lonmin - mlon;
     s_emb_bbox[3] = lonmax + mlon;
 
+    ++s_emb_generation;
     strlcpy(s_emb_want_key, key, sizeof(s_emb_want_key));
-    if (!s_emb_busy) {
+    if (s_emb_busy) {
+        tilemap_supersede(emb_tiles_job);
+    } else {
         s_emb_busy = true;
-        if (!tilemap_worker_submit(emb_tiles_job)) {
+        ui_yield_ambient_prefetch();
+        if (!tilemap_submit_visible(emb_tiles_job)) {
             ESP_LOGE(TAG, "emb tiles: worker queue full");
             s_emb_busy = false;
         }
@@ -1751,14 +1786,15 @@ static void render_map_panel(void)
 {
     if (s_selected < 0 || s_selected >= s_shown_count) {
         lv_obj_add_flag(s_emb_line, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_emb_line2, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_emb_orig, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_emb_dest, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_emb_plane, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_mb_logo, LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text(s_mb_callsign, "");
-        lv_label_set_text(s_mb_type, "");
-        lv_label_set_text(s_mb_route, L()->waiting_aircraft);
-        lv_label_set_text(s_mb_stats, "");
+        label_set_if_changed(s_mb_callsign, "");
+        label_set_if_changed(s_mb_type, "");
+        label_set_if_changed(s_mb_route, L()->waiting_aircraft);
+        label_set_if_changed(s_mb_stats, "");
         lv_bar_set_value(s_mb_bar, 0, LV_ANIM_OFF);
         return;
     }
@@ -1787,36 +1823,45 @@ static void render_map_panel(void)
     trail_gfx_update(s_emb_trail, &s_emb_trail_gfx, (uint8_t)en, 3, LV_OPA_COVER);
 
     if (rt != NULL) {
-        double glat[33], glon[33];
+        static double glat[33], glon[33];
+        static double endpoints[4];
+        double next[4] = {rt->origin.lat, rt->origin.lon, rt->destination.lat, rt->destination.lon};
+        bool recompute = memcmp(next, endpoints, sizeof(next)) != 0;
+        memcpy(endpoints, next, sizeof(next));
+        bool changed = recompute;
         int split = 33;
         for (int i = 0; i < 33; i++) {
-            geo_gc_point(rt->origin.lat, rt->origin.lon,
-                         rt->destination.lat, rt->destination.lon,
-                         (double)i / 32.0, &glat[i], &glon[i]);
+            if (recompute) {
+                geo_gc_point(rt->origin.lat, rt->origin.lon,
+                             rt->destination.lat, rt->destination.lon,
+                             (double)i / 32.0, &glat[i], &glon[i]);
+            }
             if (i > 0 && split == 33 && fabs(glon[i] - glon[i - 1]) > 180.0) {
                 split = i;   /* the path crosses the antimeridian here */
             }
             project_emb(glat[i], glon[i], &x, &y);
+            if (s_emb_pts[i].x != x || s_emb_pts[i].y != y) changed = true;
             s_emb_pts[i].x = x;
             s_emb_pts[i].y = y;
         }
-        lv_line_set_points(s_emb_line, s_emb_pts, split);
-        lv_obj_clear_flag(s_emb_line, LV_OBJ_FLAG_HIDDEN);
+        if (changed) lv_line_set_points(s_emb_line, s_emb_pts, split);
+        show_if_hidden(s_emb_line);
         if (split < 33) {
-            lv_line_set_points(s_emb_line2, &s_emb_pts[split], 33 - split);
-            lv_obj_clear_flag(s_emb_line2, LV_OBJ_FLAG_HIDDEN);
+            if (changed) lv_line_set_points(s_emb_line2, &s_emb_pts[split], 33 - split);
+            show_if_hidden(s_emb_line2);
         } else {
             lv_obj_add_flag(s_emb_line2, LV_OBJ_FLAG_HIDDEN);
         }
 
         project_emb(rt->origin.lat, rt->origin.lon, &x, &y);
         lv_obj_set_pos(s_emb_orig, x - UISX(5), y - UISY(5));
-        lv_obj_clear_flag(s_emb_orig, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_emb_orig);
         project_emb(rt->destination.lat, rt->destination.lon, &x, &y);
         lv_obj_set_pos(s_emb_dest, x - UISX(5), y - UISY(5));
-        lv_obj_clear_flag(s_emb_dest, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_emb_dest);
     } else {
         lv_obj_add_flag(s_emb_line, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_emb_line2, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_emb_orig, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_emb_dest, LV_OBJ_FLAG_HIDDEN);
     }
@@ -1830,29 +1875,31 @@ static void render_map_panel(void)
         }
         project_emb(plat, plon, &x, &y);
         obj_set_pos_if_changed(s_emb_plane, x - 14, y - 14);   /* UIZOOM keeps the 28px box */
-        lv_img_set_src(s_emb_plane, class_sprite(flight_sprite(ac)));
+        img_src_if_changed(s_emb_plane, class_sprite(flight_sprite(ac)));
         img_set_angle_if_changed(s_emb_plane, (int16_t)(ptrk * 10));
         img_recolor_if_changed(s_emb_plane,
                                alt_color(ac->alt_baro_ft, ac->on_ground));
-        lv_obj_clear_flag(s_emb_plane, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_emb_plane);
     } else {
         lv_obj_add_flag(s_emb_plane, LV_OBJ_FLAG_HIDDEN);
     }
 
-    lv_label_set_text(s_mb_callsign, ac->callsign[0] ? ac->callsign : ac->hex);
+    label_set_if_changed(s_mb_callsign, ac->callsign[0] ? ac->callsign : ac->hex);
     const char *airline = s_shown[s_selected].airline;
     if (airline[0]) {
-        lv_label_set_text_fmt(s_mb_type, "%s  -  %s", airline,
-                              ac->type_desc[0] ? ac->type_desc : ac->type_icao);
+        char description[NAME_LEN + TYPE_DESC_LEN + 4];
+        snprintf(description, sizeof(description), "%s  -  %s", airline,
+                 ac->type_desc[0] ? ac->type_desc : ac->type_icao);
+        label_set_if_changed(s_mb_type, description);
     } else {
-        lv_label_set_text(s_mb_type, ac->type_desc[0] ? ac->type_desc : ac->type_icao);
+        label_set_if_changed(s_mb_type, ac->type_desc[0] ? ac->type_desc : ac->type_icao);
     }
 
     const char *code = airline_code(ac, rt);
     const lv_img_dsc_t *logo = code ? logos_get(code) : NULL;
     if (logo != NULL) {
-        lv_img_set_src(s_mb_logo, logo);
-        lv_obj_clear_flag(s_mb_logo, LV_OBJ_FLAG_HIDDEN);
+        img_src_if_changed(s_mb_logo, logo);
+        show_if_hidden(s_mb_logo);
     } else {
         lv_obj_add_flag(s_mb_logo, LV_OBJ_FLAG_HIDDEN);
     }
@@ -1867,7 +1914,7 @@ static void render_map_panel(void)
                  rt->origin.iata[0] ? rt->origin.iata : rt->origin.icao,
                  rt->destination.city[0] ? rt->destination.city : rt->destination.icao,
                  rt->destination.iata[0] ? rt->destination.iata : rt->destination.icao);
-        lv_label_set_text(s_mb_route, buf);
+        label_set_if_changed(s_mb_route, buf);
         lv_bar_set_value(s_mb_bar, (int)(prog * 100.0), LV_ANIM_OFF);
         double remaining = geo_haversine_km(ac->lat, ac->lon,
                                             rt->destination.lat, rt->destination.lon);
@@ -1878,21 +1925,27 @@ static void render_map_panel(void)
                  units_alt(ac->alt_baro_ft, ua, sizeof(ua)),
                  units_speed(ac->gs_kts, us, sizeof(us)),
                  (int)(prog * 100.0), remaining, eta);
-        lv_label_set_text(s_mb_stats, buf);
+        label_set_if_changed(s_mb_stats, buf);
     } else {
-        lv_label_set_text(s_mb_route, L()->route_unknown);
+        label_set_if_changed(s_mb_route, L()->route_unknown);
         lv_bar_set_value(s_mb_bar, 0, LV_ANIM_OFF);
         char ua[20], us[20];
         snprintf(buf, sizeof(buf), "%s   %s   %.1f km away",
                  units_alt(ac->alt_baro_ft, ua, sizeof(ua)),
                  units_speed(ac->gs_kts, us, sizeof(us)),
                  ac->dist_nm >= 0 ? ac->dist_nm * 1.852 : 0.0);
-        lv_label_set_text(s_mb_stats, buf);
+        label_set_if_changed(s_mb_stats, buf);
     }
 }
 
+static void radar_tiles_want(void);
+
 static void radar_tiles_job(void)
 {
+    if (!lvgl_port_lock(-1)) return;
+    tilemap_begin_view();
+    unsigned generation = s_radar_generation;
+    double zoom = s_radar_zoom, lat = s_home_lat, lon = s_home_lon;
     char key[48];
     double b[4];
     strlcpy(key, s_radar_want, sizeof(key));
@@ -1906,6 +1959,7 @@ static void radar_tiles_job(void)
     if (in_place) {
         scratch = s_radar_tiles;
     }
+    lvgl_port_unlock();
     tile_view_t view;
     bool ok = scratch != NULL &&
               tilemap_render(scratch, RADAR_RENDER_W, RADAR_RENDER_H,
@@ -1919,10 +1973,10 @@ static void radar_tiles_job(void)
     int shx = 0, shy = 0;
     if (ok) {
         int ex, ey;
-        tilemap_project(&view, s_home_lat, s_home_lon, &shx, &shy);
-        tilemap_project(&view, s_home_lat, b[3], &ex, &ey);
+        tilemap_project(&view, lat, lon, &shx, &shy);
+        tilemap_project(&view, lat, b[3], &ex, &ey);
         float r = (float)(ex - shx);
-        float target = 0.92f * (RADAR_RENDER_H / 2) / (float)s_radar_zoom;
+        float target = 0.92f * (RADAR_RENDER_H / 2) / (float)zoom;
         if (r > 16.0f && target / r > 1.05f) {
             scale = target / r;
             if (scale > 2.6f) {
@@ -1933,7 +1987,8 @@ static void radar_tiles_job(void)
     }
 
     if (lvgl_port_lock(-1)) {
-        if (ok && strcmp(key, s_radar_want) == 0) {
+        bool stale = generation != s_radar_generation;
+        if (ok && !stale) {
             if (s_radar_view_ok && strcmp(key, s_radar_key) == 0 &&
                 view.missing > s_radar_missing) {
                 s_radar_partial_ms = esp_timer_get_time() / 1000;   /* retry later */
@@ -1953,6 +2008,13 @@ static void radar_tiles_job(void)
             s_radar_key[0] = '\0';
         }
         if (ok) {
+            s_displayed_east = lon + (b[3] - lon) / zoom;
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+            if (scratch == s_tile_scratch) {
+                s_tile_scratch = s_radar_tiles;
+                s_radar_tiles = scratch;
+            } else
+#endif
             if (!in_place) {
                 memcpy(s_radar_tiles, scratch, (size_t)RADAR_RENDER_W * RADAR_RENDER_H * 2);
             }
@@ -1984,14 +2046,15 @@ static void radar_tiles_job(void)
                 render_list_rows();
             }
         }
+        s_radar_busy = false;
+        if (stale) radar_tiles_want();
         lvgl_port_unlock();
     }
-    s_radar_busy = false;
 }
 
 static void radar_tiles_want(void)
 {
-    if (!s_home_ok || s_radar_busy) {
+    if (!s_home_ok) {
         return;
     }
     int radius_nm = settings_get()->radius_nm;
@@ -2005,7 +2068,8 @@ static void radar_tiles_want(void)
      * every 10 minutes while the overlay is on, like the screensaver. */
     bool rain_stale = settings_get()->rain_overlay && s_radar_view_ok &&
                       s_radar_done_ms != 0 && now_ms - s_radar_done_ms > 10 * 60 * 1000;
-    if (strcmp(key, s_radar_key) == 0 && !radar_stale && !rain_stale) {
+    if (s_radar_busy && !strcmp(key, s_radar_want)) return;
+    if (!s_radar_busy && strcmp(key, s_radar_key) == 0 && !radar_stale && !rain_stale) {
         return;
     }
     double rkm = radius_nm * 1.852 * s_radar_zoom;
@@ -2022,9 +2086,15 @@ static void radar_tiles_want(void)
                 s_radar_bbox[0], s_radar_bbox[1], s_radar_bbox[2], s_radar_bbox[3],
                 s_home_lat, s_home_lon, radius_nm);
     strlcpy(s_radar_want, key, sizeof(s_radar_want));
+    s_radar_generation++;
+    if (s_radar_busy) {
+        tilemap_supersede(radar_tiles_job);
+        return;
+    }
     s_radar_busy = true;
     ESP_LOGI(TAG, "radar tiles: spawn for %s", key);
-    if (!tilemap_worker_submit(radar_tiles_job)) {
+    ui_yield_ambient_prefetch();
+    if (!tilemap_submit_visible(radar_tiles_job)) {
         ESP_LOGE(TAG, "radar tiles: worker queue full");
         s_radar_busy = false;
     }
@@ -2207,7 +2277,7 @@ static void flight_card_update(flight_card_t *c, const char *callsign,
     const lv_img_dsc_t *ldsc = (logo_code && logo_code[0]) ? logos_get(logo_code) : NULL;
     if (ldsc != NULL) {
         img_src_if_changed(c->logo, ldsc);
-        lv_obj_clear_flag(c->logo, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(c->logo);
     } else {
         lv_obj_add_flag(c->logo, LV_OBJ_FLAG_HIDDEN);
     }
@@ -2231,7 +2301,7 @@ static void flight_card_update(flight_card_t *c, const char *callsign,
         format_airport_full(&rt->destination, dest, sizeof(dest));
         snprintf(rbuf, sizeof(rbuf), "%s  " LV_SYMBOL_RIGHT "  %s", orig, dest);
         label_set_if_changed(c->route, rbuf);
-        lv_obj_clear_flag(c->route, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(c->route);
 
         if (has_pos) {
             double prog = geo_progress(rt->origin.lat, rt->origin.lon,
@@ -2243,7 +2313,7 @@ static void flight_card_update(flight_card_t *c, const char *callsign,
             double remaining = geo_haversine_km(lat, lon,
                                                 rt->destination.lat, rt->destination.lon);
             lv_bar_set_value(c->bar, pct, LV_ANIM_OFF);
-            lv_obj_clear_flag(c->bar, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(c->bar);
 
             char eta[40];
             format_eta(eta, sizeof(eta), remaining, gs_kts);
@@ -2389,9 +2459,8 @@ static void map_apts_refresh(const tile_view_t *view, float scale, int px, int p
     int missing = 0;
     char miss_icao[MAX_MAP_AIRPORTS][5];
     for (int i = 0; i < n; i++) {
-        airport_t ap;
-        memset(&ap, 0, sizeof(ap));
-        airports_lookup(rwa[i].icao, &ap);
+        airport_t ap = {0};
+        airports_lookup_tag(rwa[i].icao, ap.iata);
         strlcpy(list[out_n].icao, rwa[i].icao, sizeof(list[out_n].icao));
         strlcpy(list[out_n].iata, ap.iata, sizeof(list[out_n].iata));
         list[out_n].lat = rwa[i].lat;
@@ -2804,7 +2873,7 @@ static void apt_card_update(apt_card_t *c, const char *icao, double fallback_lat
     }
     if (sub[0]) {
         label_set_if_changed(c->sub, sub);
-        lv_obj_clear_flag(c->sub, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(c->sub);
     } else {
         lv_obj_add_flag(c->sub, LV_OBJ_FLAG_HIDDEN);
     }
@@ -2812,7 +2881,7 @@ static void apt_card_update(apt_card_t *c, const char *icao, double fallback_lat
     /* Row 3: Human-readable runways (number + length) */
     if (s_det_rwy[0]) {
         label_set_if_changed(c->rwys, s_det_rwy);
-        lv_obj_clear_flag(c->rwys, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(c->rwys);
     } else {
         lv_obj_add_flag(c->rwys, LV_OBJ_FLAG_HIDDEN);
     }
@@ -2877,7 +2946,7 @@ static void apt_card_update(apt_card_t *c, const char *icao, double fallback_lat
     if (in_total == 0 && out_total == 0) {
         text_color_if_changed(c->inbound, COL_DIM);
         label_set_if_changed(c->inbound, "Live traffic: no tracked routes");
-        lv_obj_clear_flag(c->inbound, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(c->inbound);
         lv_obj_add_flag(c->outbound, LV_OBJ_FLAG_HIDDEN);
     } else {
         char tbuf[320];
@@ -2885,14 +2954,14 @@ static void apt_card_update(apt_card_t *c, const char *icao, double fallback_lat
             apt_trf_format("Inbound", in_total, in_list, in_uniq, tbuf, sizeof(tbuf));
             text_color_if_changed(c->inbound, lv_color_hex(0x39d98a));
             label_set_if_changed(c->inbound, tbuf);
-            lv_obj_clear_flag(c->inbound, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(c->inbound);
         } else {
             lv_obj_add_flag(c->inbound, LV_OBJ_FLAG_HIDDEN);
         }
         if (out_total > 0) {
             apt_trf_format("Outbound", out_total, out_list, out_uniq, tbuf, sizeof(tbuf));
             label_set_if_changed(c->outbound, tbuf);
-            lv_obj_clear_flag(c->outbound, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(c->outbound);
         } else {
             lv_obj_add_flag(c->outbound, LV_OBJ_FLAG_HIDDEN);
         }
@@ -3193,7 +3262,7 @@ static void asp_layer_draw(asp_layer_t *ly, lv_obj_t *parent, lv_obj_t *base,
             m++;
         }
         lv_line_set_points(ly->line[i], ly->pts[i], m);
-        lv_obj_clear_flag(ly->line[i], LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(ly->line[i]);
         bool seen = false;
         for (int k = 0; k < n_labelled; k++) {
             seen |= labelled[k] == a->id;
@@ -3202,7 +3271,7 @@ static void asp_layer_draw(asp_layer_t *ly, lv_obj_t *parent, lv_obj_t *base,
             labelled[n_labelled++] = a->id;
             lv_label_set_text(ly->lbl[i], a->tag);
             lv_obj_set_pos(ly->lbl[i], lx + UISX(3), ly0 - UISY(16));
-            lv_obj_clear_flag(ly->lbl[i], LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(ly->lbl[i]);
         } else {
             lv_obj_add_flag(ly->lbl[i], LV_OBJ_FLAG_HIDDEN);
         }
@@ -3299,7 +3368,7 @@ static void ship_group_cb(lv_event_t *e)
         lv_label_set_text(inf, ib);
         lv_obj_align(inf, LV_ALIGN_RIGHT_MID, 0, 0);
     }
-    lv_obj_clear_flag(s_grp_pop, LV_OBJ_FLAG_HIDDEN);
+    show_if_hidden(s_grp_pop);
     lv_obj_move_foreground(s_grp_pop);
 }
 
@@ -3362,10 +3431,10 @@ static void render_radar_extras(bool map_mode, int radius_nm)
     lv_obj_add_flag(s_x_iss_lbl, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_x_iss_status, LV_OBJ_FLAG_HIDDEN);
     if (iss_shown) {
-        lv_obj_clear_flag(s_x_iss_dot, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(s_x_iss_lbl, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_x_iss_dot);
+        show_if_hidden(s_x_iss_lbl);
     } else if (iss_status) {
-        lv_obj_clear_flag(s_x_iss_status, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_x_iss_status);
     }
 
     /* naked-eye satellites up right now (dark sky, sunlit, above 10 deg) */
@@ -3405,7 +3474,7 @@ static void render_radar_extras(bool map_mode, int radius_nm)
         }
         lv_obj_align(s_x_sat_status, LV_ALIGN_TOP_RIGHT, -UISX(8),
                      iss_status ? UISY(28) : UISY(6));
-        lv_obj_clear_flag(s_x_sat_status, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_x_sat_status);
     } else {
         lv_obj_add_flag(s_x_sat_status, LV_OBJ_FLAG_HIDDEN);
     }
@@ -3425,8 +3494,8 @@ static void render_radar_extras(bool map_mode, int radius_nm)
                      (double)(sondes[i].alt_m / 1000.0f));
             lv_label_set_text(s_x_sonde_lbl[i], slbl);
             lv_obj_set_pos(s_x_sonde_lbl[i], x + UISX(8), y - UISY(8));
-            lv_obj_clear_flag(s_x_sonde_dot[i], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(s_x_sonde_lbl[i], LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_x_sonde_dot[i]);
+            show_if_hidden(s_x_sonde_lbl[i]);
         } else {
             lv_obj_add_flag(s_x_sonde_dot[i], LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(s_x_sonde_lbl[i], LV_OBJ_FLAG_HIDDEN);
@@ -3438,7 +3507,6 @@ static void render_radar_extras(bool map_mode, int radius_nm)
 
     /* place everything first, then collapse overlaps into count badges */
     static int px[MAX_SHIPS], py[MAX_SHIPS];
-    static bool used[MAX_SHIPS];
     int placed_idx[MAX_SHIPS];
     int placed = 0;
     for (int i = 0; i < nsh; i++) {
@@ -3447,7 +3515,6 @@ static void render_radar_extras(bool map_mode, int radius_nm)
             px[placed] = x;
             py[placed] = y;
             placed_idx[placed] = i;
-            used[placed] = false;
             placed++;
         }
     }
@@ -3535,8 +3602,8 @@ static void render_radar_extras(bool map_mode, int radius_nm)
                 lv_label_set_text(s_x_ship_lbl[drawn],
                                   sh1->name[0] ? sh1->name : "ship");
                 lv_obj_set_pos(s_x_ship_lbl[drawn], px[i] + UISX(8), py[i] - UISY(8));
-                lv_obj_clear_flag(s_x_ship_dot[drawn], LV_OBJ_FLAG_HIDDEN);
-                lv_obj_clear_flag(s_x_ship_lbl[drawn], LV_OBJ_FLAG_HIDDEN);
+                show_if_hidden(s_x_ship_dot[drawn]);
+                show_if_hidden(s_x_ship_lbl[drawn]);
                 drawn++;
                 break;
             }
@@ -3558,7 +3625,7 @@ static void render_radar_extras(bool map_mode, int radius_nm)
         lv_obj_set_pos(s_x_grp[groups],
                        (int)(gx[g] / gcnt[g]) - lv_obj_get_width(s_x_grp[groups]) / 2,
                        (int)(gy[g] / gcnt[g]) - UISY(15));
-        lv_obj_clear_flag(s_x_grp[groups], LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_x_grp[groups]);
         groups++;
     }
     for (int i = drawn; i < MAX_SHIP_MARKERS; i++) {
@@ -3579,39 +3646,41 @@ static void render_radar_panel(void)
     bool map_mode = s_radar_view_ok;
     int hx = RADAR_CX, hy = RADAR_CY;
     int rpx = RADAR_R;
+    char range[48];
 
     if (map_mode) {
         radar_project(s_home_lat, s_home_lon, &hx, &hy);
         int ex, ey;
-        radar_project(s_home_lat, s_radar_bbox[3], &ex, &ey);
+        radar_project(s_home_lat, s_displayed_east, &ex, &ey);
         rpx = ex - hx;
         if (rpx < 20) {
             rpx = 20;
         }
-        lv_obj_clear_flag(s_radar_img, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_radar_img);
         /* single range ring on the map */
-        lv_obj_clear_flag(s_radar_rings[2], LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_radar_rings[2]);
         lv_obj_set_size(s_radar_rings[2], rpx * 2, rpx * 2);
         lv_obj_set_pos(s_radar_rings[2], hx - rpx, hy - rpx);
         lv_obj_add_flag(s_radar_rings[0], LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_radar_rings[1], LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_pos(s_radar_home, hx - UISX(5), hy - UISY(5));
-        lv_label_set_text_fmt(s_radar_range, "%d km", (int)(radius_nm * 1.852));
+        snprintf(range, sizeof(range), "%d km", (int)(radius_nm * 1.852));
     } else {
         lv_obj_add_flag(s_radar_img, LV_OBJ_FLAG_HIDDEN);
         for (int i = 0; i < 3; i++) {
             int r = RADAR_R * (i + 1) / 3;
-            lv_obj_clear_flag(s_radar_rings[i], LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_radar_rings[i]);
             lv_obj_set_size(s_radar_rings[i], r * 2, r * 2);
             lv_obj_set_pos(s_radar_rings[i], RADAR_CX - r, RADAR_CY - r);
         }
         lv_obj_set_pos(s_radar_home, RADAR_CX - UISX(5), RADAR_CY - UISY(5));
-        lv_label_set_text_fmt(s_radar_range, L()->ring_fmt, (int)(radius_nm * 1.852 / 3));
+        snprintf(range, sizeof(range), L()->ring_fmt, (int)(radius_nm * 1.852 / 3));
     }
+    label_set_if_changed(s_radar_range, range);
 
     /* Clickable 3-letter airport tags over runway-backed airports on map mode */
     if (map_mode) {
-        if (strcmp(s_radar_apt_key, s_radar_key) != 0) {
+        if (settings_get()->map_airports && strcmp(s_radar_apt_key, s_radar_key) != 0) {
             map_apts_refresh(&s_radar_view, s_radar_scale, s_radar_spx, s_radar_spy,
                              s_radar_apt_list, &s_radar_apt_count);
             strlcpy(s_radar_apt_key, s_radar_key, sizeof(s_radar_apt_key));
@@ -3640,7 +3709,7 @@ static void render_radar_panel(void)
             lv_obj_set_style_border_color(s_radar_apts[i],
                                           asel ? COL_SEL_PLANE : lv_color_hex(0x2d6a62), 0);
             obj_set_pos_if_changed(s_radar_apts[i], ax - UISX(14), ay + UISY(12));
-            lv_obj_clear_flag(s_radar_apts[i], LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_radar_apts[i]);
         }
     } else {
         for (int i = 0; i < MAX_MAP_AIRPORTS; i++) {
@@ -3778,7 +3847,7 @@ static void render_radar_panel(void)
         obj_set_pos_if_changed(s_radar_dots[i], x - 14, y - 14);   /* UIZOOM keeps the 28px box */
         img_src_if_changed(s_radar_dots[i], class_sprite(t->fcls));
         img_set_angle_if_changed(s_radar_dots[i], (int16_t)(ptrk * 10));
-        lv_img_set_zoom(s_radar_dots[i], UIZOOM(232));
+        if (lv_img_get_zoom(s_radar_dots[i]) != UIZOOM(232)) lv_img_set_zoom(s_radar_dots[i], UIZOOM(232));
         img_recolor_if_changed(s_radar_dots[i], pcol);
         if (sel && bub_idx >= 1) {
             uint32_t top = bub_idx - 1;
@@ -3786,7 +3855,7 @@ static void render_radar_panel(void)
                 lv_obj_move_to_index(s_radar_dots[i], (int32_t)top);
             }
         }
-        lv_obj_clear_flag(s_radar_dots[i], LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_radar_dots[i]);
     }
     if (map_mode && s_radar_apt_icao[0] && s_radar_apt_card.box != NULL) {
         double alat = s_home_lat, alon = s_home_lon;
@@ -3798,7 +3867,7 @@ static void render_radar_panel(void)
             }
         }
         apt_card_update(&s_radar_apt_card, s_radar_apt_icao, alat, alon);
-        lv_obj_clear_flag(s_radar_apt_card.box, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_radar_apt_card.box);
         if (s_radar_card.box != NULL) {
             lv_obj_add_flag(s_radar_card.box, LV_OBJ_FLAG_HIDDEN);
         }
@@ -3834,7 +3903,7 @@ static void render_radar_panel(void)
                                ext_ac->lat, ext_ac->lon, true,
                                ext_ac->alt_ft, ext_ac->ground,
                                ext_ac->gs_kts, ext_ac->dist_nm);
-            lv_obj_clear_flag(s_radar_card.box, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_radar_card.box);
         } else if (planes_on && selac != NULL && !s_radar_bub_off && s_radar_card.box != NULL) {
             const route_info_t *srt = s_shown[s_selected].route.callsign[0] &&
                                       s_shown[s_selected].route.valid
@@ -3847,7 +3916,7 @@ static void render_radar_panel(void)
                                selac->lat, selac->lon, selac->has_pos,
                                selac->alt_baro_ft, selac->on_ground,
                                selac->gs_kts, selac->dist_nm);
-            lv_obj_clear_flag(s_radar_card.box, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_radar_card.box);
         } else if (s_radar_card.box != NULL) {
             lv_obj_add_flag(s_radar_card.box, LV_OBJ_FLAG_HIDDEN);
         }
@@ -3982,10 +4051,12 @@ static void amb_freeze(void)
 
 static void amb_tiles_job(void)
 {
-    char key[48];
+    if (!lvgl_port_lock(-1)) return;
     double b[4];
-    strlcpy(key, s_amb_key, sizeof(key));
     memcpy(b, s_amb_bbox, sizeof(b));
+    bool refreshing = s_amb_view_ok;
+    double lat = s_home_lat, lon = s_home_lon;
+    lvgl_port_unlock();
 
     /* Composes in its own canvas: with the flash tile cache a render is
      * fast and nearly always complete, and skipping the background flood
@@ -4001,7 +4072,7 @@ static void amb_tiles_job(void)
      * it the old in-place path remains. */
     const size_t amb_bytes = (size_t)AMB_RENDER_W * AMB_RENDER_H * 2;
     uint16_t *offscreen = NULL;
-    if (s_amb_view_ok &&
+    if (refreshing &&
         heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) > amb_bytes + 1024 * 1024) {
         offscreen = heap_caps_malloc(amb_bytes, MALLOC_CAP_SPIRAM);
     }
@@ -4032,37 +4103,39 @@ static void amb_tiles_job(void)
         runways_draw(scratch, AMB_RENDER_W, AMB_RENDER_H, &view);
     }
 
-        float scale = 1.0f;
-        int hx = AMB_RENDER_W / 2, hy = AMB_RENDER_H / 2;
-        if (ok) {
-            /* Integer tile zooms rarely land exactly; pre-stretch the map
-             * once so the observation circle spans the full height. */
-            int ex, ey;
-            tilemap_project(&view, s_home_lat, s_home_lon, &hx, &hy);
-            double rkm = settings_get()->radius_nm * 1.852;
-            tilemap_project(&view, s_home_lat + rkm / 111.0, s_home_lon, &ex, &ey);
-            float r = (float)(hy - ey);
-            float half = (float)(AMB_RENDER_H / 2);
-            if (r > 20.0f && r < half) {
-                scale = half / r;
-                if (scale > 2.5f) {
-                    scale = 2.5f;
-                }
-            }
-            if (scale > 1.05f) {
-                fb_upscale(scratch, AMB_RENDER_W, AMB_RENDER_H, hx, hy, scale);
-            } else {
-                scale = 1.0f;
+    float scale = 1.0f;
+    int hx = AMB_RENDER_W / 2, hy = AMB_RENDER_H / 2;
+    if (ok) {
+        /* Integer tile zooms rarely land exactly; pre-stretch the map
+         * once so the observation circle spans the full height. */
+        int ex, ey;
+        tilemap_project(&view, lat, lon, &hx, &hy);
+        double rkm = settings_get()->radius_nm * 1.852;
+        tilemap_project(&view, lat + rkm / 111.0, lon, &ex, &ey);
+        float r = (float)(hy - ey);
+        float half = (float)(AMB_RENDER_H / 2);
+        if (r > 20.0f && r < half) {
+            scale = half / r;
+            if (scale > 2.5f) {
+                scale = 2.5f;
             }
         }
+        if (scale > 1.05f) {
+            fb_upscale(scratch, AMB_RENDER_W, AMB_RENDER_H, hx, hy, scale);
+        } else {
+            scale = 1.0f;
+        }
+    }
 
-        if (lvgl_port_lock(-1)) {
+    if (lvgl_port_lock(-1)) {
         ok = ok && s_amb_tiles != NULL;   /* boot-allocated */
         if (ok && offscreen != NULL && view.missing > s_amb_missing) {
             ok = false;   /* keep the more complete frame already shown */
         }
         if (ok && offscreen != NULL) {
-            memcpy(s_amb_tiles, offscreen, amb_bytes);
+            uint16_t *old = s_amb_tiles;
+            s_amb_tiles = offscreen;
+            offscreen = old;
         }
         if (ok) {
             s_amb_view = view;
@@ -4087,6 +4160,8 @@ static void amb_tiles_job(void)
                 render_ambient();
             }
         }
+        s_amb_busy = false;
+        if (!ok && !s_amb && !s_amb_view_ok) s_amb_last_try = -20001;
         amb_thaw();
         lvgl_port_unlock();
     }
@@ -4094,7 +4169,6 @@ static void amb_tiles_job(void)
     free(offscreen);
     ESP_LOGI("ui", "ambient tiles: %s (scale %.2f%s)", ok ? "ok" : "FAILED",
              (double)scale, was_off ? ", off screen" : "");
-    s_amb_busy = false;
 }
 
 /* Bundled 800x400 world.png zoomed to fill the ambient screen (1.0 on the
@@ -4162,11 +4236,10 @@ static void amb_spawn_tiles(void)
     s_amb_bbox[1] = s_home_lat + dlat;
     s_amb_bbox[2] = s_home_lon - dlon;
     s_amb_bbox[3] = s_home_lon + dlon;
-    snprintf(s_amb_key, sizeof(s_amb_key), "amb");
     s_amb_last_try = esp_timer_get_time() / 1000;
     ESP_LOGI("ui", "ambient tiles: spawning worker");
     s_amb_busy = true;
-    if (!tilemap_worker_submit(amb_tiles_job)) {
+    if (!(s_amb ? tilemap_submit_visible(amb_tiles_job) : tilemap_worker_submit(amb_tiles_job))) {
         ESP_LOGE("ui", "ambient tiles: worker queue full");
         s_amb_busy = false;
     }
@@ -4218,9 +4291,9 @@ static void render_ambient(void)
         if (r > 10) {
             lv_obj_set_size(s_amb_ring, r * 2, r * 2);
             lv_obj_set_pos(s_amb_ring, hx - r, hy - r);
-            lv_obj_clear_flag(s_amb_ring, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_amb_ring);
             lv_obj_set_pos(s_amb_home, hx - UISX(4), hy - UISY(4));
-            lv_obj_clear_flag(s_amb_home, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_amb_home);
         }
     }
     if (s_amb_view_ok && settings_get()->airspace_amb) {
@@ -4230,7 +4303,7 @@ static void render_ambient(void)
     }
     /* Clickable 3-letter airport tags over runway-backed airports */
     if (s_amb_view_ok && s_home_ok) {
-        if (!s_amb_apt_built) {
+        if (settings_get()->map_airports && !s_amb_apt_built) {
             map_apts_refresh(&s_amb_view, s_amb_scale, s_amb_px, s_amb_py,
                              s_amb_apt_list, &s_amb_apt_count);
             s_amb_apt_built = true;
@@ -4259,7 +4332,7 @@ static void render_ambient(void)
             lv_obj_set_style_border_color(s_amb_apts[i],
                                           asel ? COL_SEL_PLANE : lv_color_hex(0x2d6a62), 0);
             obj_set_pos_if_changed(s_amb_apts[i], ax - UISX(14), ay + UISY(12));
-            lv_obj_clear_flag(s_amb_apts[i], LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_amb_apts[i]);
         }
     } else {
         for (int i = 0; i < MAX_MAP_AIRPORTS; i++) {
@@ -4361,7 +4434,7 @@ static void render_ambient(void)
                 lv_obj_move_to_index(s_amb_planes[i], (int32_t)top);
             }
         }
-        lv_obj_clear_flag(s_amb_planes[i], LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_amb_planes[i]);
     }
 
     /* static bottom-left info card: airport card OR tapped aircraft card */
@@ -4375,7 +4448,7 @@ static void render_ambient(void)
             }
         }
         apt_card_update(&s_amb_apt_card, s_amb_apt_icao, alat, alon);
-        lv_obj_clear_flag(s_amb_apt_card.box, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_amb_apt_card.box);
         lv_obj_move_foreground(s_amb_apt_card.box);
         if (s_amb_card.box != NULL) {
             lv_obj_add_flag(s_amb_card.box, LV_OBJ_FLAG_HIDDEN);
@@ -4435,7 +4508,7 @@ static void render_ambient(void)
                                    airline, tstr, lcode, rt,
                                    at->lat, at->lon, true,
                                    at->alt_ft, at->ground, at->gs_kts, at->dist_nm);
-                lv_obj_clear_flag(s_amb_card.box, LV_OBJ_FLAG_HIDDEN);
+                show_if_hidden(s_amb_card.box);
                 lv_obj_move_foreground(s_amb_card.box);
             } else {
                 lv_obj_add_flag(s_amb_card.box, LV_OBJ_FLAG_HIDDEN);
@@ -4509,7 +4582,7 @@ static void render_ambient(void)
         }
         placed[nplaced++] = box;
         lv_obj_set_pos(s_amb_lbls[i], lx, ly);
-        lv_obj_clear_flag(s_amb_lbls[i], LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_amb_lbls[i]);
     }
 }
 
@@ -4540,6 +4613,7 @@ static void amb_close(void)
            the next periodic update writes into freed memory (field crash
            found on the 7B: weather tick after an ambient cycle) */
         s_amb_clock = NULL;
+        s_amb_img = NULL;
         s_amb_wx = NULL;
         s_amb_note = NULL;
         memset(&s_amb_card, 0, sizeof(s_amb_card));
@@ -4553,7 +4627,6 @@ static void amb_close(void)
         /* The canvas is boot-allocated and permanent: freeing it under
          * pressure used to guarantee the re-allocation would fail later
          * in a fragmented PSRAM (the 7B's forever-dark screensaver). */
-        s_amb_scale = 1.0f;
         s_amb_sel_cs[0] = '\0';
         s_amb_apt_icao[0] = '\0';
         /* ui_update skipped list/right renders while the overlay covered
@@ -4672,7 +4745,7 @@ static void amb_show(void)
         }
         lv_obj_set_parent(s_retro_panel, s_amb);
         lv_obj_set_pos(s_retro_panel, (SCR_W - RADAR_W) / 2, (SCR_H - RADAR_H) / 2);
-        lv_obj_clear_flag(s_retro_panel, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_retro_panel);
         render_retro_panel();
         return;
     }
@@ -4775,8 +4848,8 @@ static void amb_show(void)
     lv_obj_align(s_amb_wx, LV_ALIGN_TOP_RIGHT, -UISX(10), UISY(12));
     lv_label_set_text(s_amb_wx, s_weather_txt);
 
-    /* home-area tiles for the whole screen */
-    amb_spawn_tiles();
+    /* render_ambient handles stale rain and partial frames. */
+    if (!s_amb_view_ok) amb_spawn_tiles();
     render_ambient();
 }
 
@@ -4785,6 +4858,31 @@ void ui_ambient_dismiss(void)
     if (s_amb != NULL) {
         amb_close();
     }
+}
+
+const char *ui_perf_view(void)
+{
+    static const char *const names[VIEW_COUNT] = { "detail", "route", "radar", "stats", "retro" };
+    if (s_amb) return s_amb_retro ? "ambient-retro" : "ambient";
+    return names[s_view_mode];
+}
+
+/* Called under the LVGL lock. A square screensaver needs sqrt(2) times
+ * the radius at the corners. Allow some margin for projection and zoom. */
+float ui_traffic_scale(void)
+{
+    if (s_amb) return s_amb_retro ? 1.0f : 1.55f;
+    if (s_view_mode != VIEW_RADAR) return 1.0f;
+    if (s_radar_view_ok && !s_radar_busy && s_home_ok) {
+        int hx, hy, ex, ey;
+        radar_project(s_home_lat, s_home_lon, &hx, &hy);
+        double east = settings_get()->radius_nm * 1.852 /
+                      (111.0 * cos(s_home_lat * M_PI / 180.0));
+        radar_project(s_home_lat, s_home_lon + east, &ex, &ey);
+        float corner = hypotf(fmaxf(hx, RADAR_W - hx), fmaxf(hy, RADAR_H - hy));
+        if (ex > hx) return fmaxf(1.0f, 1.1f * corner / (ex - hx));
+    }
+    return fmaxf(1.0f, 2.15f * (float)s_radar_zoom);
 }
 
 void ui_selected_hex(char *out, size_t n)
@@ -4832,7 +4930,7 @@ static void wake_shield_show(bool show)
             lv_obj_add_flag(s_wake_shield, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_event_cb(s_wake_shield, wake_shield_cb, LV_EVENT_CLICKED, NULL);
         }
-        lv_obj_clear_flag(s_wake_shield, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_wake_shield);
         lv_obj_move_foreground(s_wake_shield);
     } else if (s_wake_shield != NULL) {
         lv_obj_add_flag(s_wake_shield, LV_OBJ_FLAG_HIDDEN);
@@ -5041,7 +5139,7 @@ static void retro_rain_job(void)
             s_retro_rain_dsc.data = (const uint8_t *)s_retro_rain_buf;
             s_retro_rain_dsc.data_size = (size_t)w * h * 2;
             lv_img_set_src(s_retro_rain_img, &s_retro_rain_dsc);
-            lv_obj_clear_flag(s_retro_rain_img, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_retro_rain_img);
         }
         lvgl_port_unlock();
     }
@@ -5131,8 +5229,14 @@ static void retro_timer_cb(lv_timer_t *t)
         if (opa < 25) {
             opa = 25;
         }
-        lv_obj_set_style_bg_opa(s_retro_blips[i], opa, 0);
-        lv_obj_set_style_text_opa(s_retro_lbls[i], opa > 60 ? opa : 0, 0);
+        if (lv_obj_get_style_bg_opa(s_retro_blips[i], 0) != opa) {
+            lv_obj_set_style_bg_opa(s_retro_blips[i], opa, 0);
+        }
+        lv_opa_t text = opa > 60 ? opa : 0;
+        if (!lv_obj_has_flag(s_retro_lbls[i], LV_OBJ_FLAG_HIDDEN) &&
+            lv_obj_get_style_text_opa(s_retro_lbls[i], 0) != text) {
+            lv_obj_set_style_text_opa(s_retro_lbls[i], text, 0);
+        }
     }
 }
 
@@ -5174,7 +5278,7 @@ static void retro_map_update(void)
         return;
     }
     if (strcmp(s_retro_map_key, s_radar_key) == 0) {
-        lv_obj_clear_flag(s_retro_map_img, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_retro_map_img);
         return;
     }
     if (s_retro_map_buf == NULL) {
@@ -5278,7 +5382,7 @@ static void retro_map_update(void)
     s_retro_map_dsc.data = (const uint8_t *)s_retro_map_buf;
     s_retro_map_dsc.data_size = (size_t)RADAR_W * RADAR_H * 2;
     lv_img_set_src(s_retro_map_img, &s_retro_map_dsc);
-    lv_obj_clear_flag(s_retro_map_img, LV_OBJ_FLAG_HIDDEN);
+    show_if_hidden(s_retro_map_img);
     strlcpy(s_retro_map_key, s_radar_key, sizeof(s_retro_map_key));
     ESP_LOGI(TAG, "retro map underlay rebuilt");
 }
@@ -5309,7 +5413,7 @@ static void render_retro_panel(void)
         lv_obj_set_pos(s_retro_blips[i], x - UISX(3), y - UISY(3));
         lv_obj_set_pos(s_retro_lbls[i], x + UISX(8), y - UISY(7));
         lv_label_set_text(s_retro_lbls[i], s_all[i].callsign);
-        lv_obj_clear_flag(s_retro_blips[i], LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_retro_blips[i]);
         s_retro_bearing[i] = s_all[i].dir_deg;
         s_retro_valid[i] = true;
 
@@ -5324,7 +5428,7 @@ static void render_retro_panel(void)
         if (clash) {
             lv_obj_add_flag(s_retro_lbls[i], LV_OBJ_FLAG_HIDDEN);
         } else {
-            lv_obj_clear_flag(s_retro_lbls[i], LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_retro_lbls[i]);
             lbl_box[nlbl].x1 = x + 8;
             lbl_box[nlbl].y1 = y - 7;
             lbl_box[nlbl].x2 = x + 8 + 78;
@@ -5665,7 +5769,7 @@ static void build_detail(lv_obj_t *scr)
 #if defined(CONFIG_CANFLIGHT_BOARD_WAVESHARE_7B)
     s_big = true;
 #else
-    s_big = DTL_VEXT >= 160;
+    s_big = DTL_VEXT >= 160 && SCR_W >= 800;
 #endif
     s_f_code = s_big ? UIFONT(&lv_font_montserrat_44, &lv_font_montserrat_28) : UIFONT(&lv_font_montserrat_32, &lv_font_montserrat_20);
     s_f_val = s_big ? UIFONT(&lv_font_montserrat_28, &lv_font_montserrat_16) : UIFONT(&lv_font_montserrat_20, &lv_font_montserrat_12);
@@ -5711,10 +5815,19 @@ static void build_detail(lv_obj_t *scr)
     lv_obj_set_pos(s_airline_label, name_x, s_big ? UISY(56) : UISY(38));
     s_type_label = make_label(s_detail_content, s_f_name, COL_ACCENT);
     lv_obj_set_pos(s_type_label, name_x, s_big ? UISY(88) : UISY(62));
+    if (SCR_W < 800 && DTL_VEXT >= 160) {
+        lv_obj_set_width(s_airline_label, DTL_W - name_x);
+        lv_obj_set_width(s_type_label, DTL_W - name_x);
+        lv_label_set_long_mode(s_airline_label, LV_LABEL_LONG_DOT);
+        lv_label_set_long_mode(s_type_label, LV_LABEL_LONG_DOT);
+    }
 
     lv_obj_t *btn_map = lv_btn_create(s_detail_content);
     lv_obj_set_size(btn_map, s_big ? UISX(118) : UISX(96), s_big ? UISY(48) : UISY(40));
-    lv_obj_align(btn_map, LV_ALIGN_TOP_RIGHT, 0, 0);
+    /* The square panel has room below the logo, but an eight-character
+     * callsign can otherwise sit behind the action buttons. */
+    int action_y = SCR_W < 800 && DTL_VEXT >= 160 ? UISY(100) : 0;
+    lv_obj_align(btn_map, LV_ALIGN_TOP_RIGHT, 0, action_y);
     lv_obj_set_style_bg_color(btn_map, COL_ROW, 0);
     lv_obj_add_event_cb(btn_map, map_click_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *ml = make_label(btn_map, s_f_name, COL_TEXT);
@@ -5723,7 +5836,7 @@ static void build_detail(lv_obj_t *scr)
 
     lv_obj_t *btn_photo = lv_btn_create(s_detail_content);
     lv_obj_set_size(btn_photo, s_big ? UISX(72) : UISX(60), s_big ? UISY(48) : UISY(40));
-    lv_obj_align(btn_photo, LV_ALIGN_TOP_RIGHT, s_big ? -UISX(128) : -UISX(104), 0);
+    lv_obj_align(btn_photo, LV_ALIGN_TOP_RIGHT, s_big ? -UISX(128) : -UISX(104), action_y);
     lv_obj_set_style_bg_color(btn_photo, COL_ROW, 0);
     lv_obj_add_event_cb(btn_photo, photo_click_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *pl = make_label(btn_photo, s_f_name, COL_TEXT);
@@ -5865,7 +5978,7 @@ static void motion_tick_cb(lv_timer_t *timer)
             }
             obj_set_pos_if_changed(s_amb_planes[i], x - 14, y - 14);
             img_set_angle_if_changed(s_amb_planes[i], (int16_t)(trk * 10));
-            lv_obj_clear_flag(s_amb_planes[i], LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_amb_planes[i]);
 
             if (s_amb_trail_n[i] >= 2 && s_amb_trails[i] != NULL && s_amb_trail_pts != NULL) {
                 lv_point_t *tip = &s_amb_trail_pts[i][s_amb_trail_n[i] - 1];
@@ -5943,7 +6056,7 @@ static void motion_tick_cb(lv_timer_t *timer)
             }
             obj_set_pos_if_changed(s_radar_dots[i], x - 14, y - 14);
             img_set_angle_if_changed(s_radar_dots[i], (int16_t)(trk * 10));
-            lv_obj_clear_flag(s_radar_dots[i], LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_radar_dots[i]);
 
             if (s_radar_trail_n[i] >= 2 && s_radar_trails[i] != NULL && s_radar_trail_pts != NULL) {
                 lv_point_t *tip = &s_radar_trail_pts[i][s_radar_trail_n[i] - 1];
@@ -6006,6 +6119,9 @@ void ui_init(void)
      * allocation costs nothing extra in steady state - every buffer ends
      * up allocated anyway once each view has been visited. */
     s_amb_tiles = heap_caps_malloc((size_t)AMB_RENDER_W * AMB_RENDER_H * 2, MALLOC_CAP_SPIRAM);
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    s_tile_scratch = heap_caps_malloc((size_t)RADAR_RENDER_W * RADAR_RENDER_H * 2, MALLOC_CAP_SPIRAM);
+#endif
     s_radar_tiles = heap_caps_malloc((size_t)RADAR_RENDER_W * RADAR_RENDER_H * 2, MALLOC_CAP_SPIRAM);
     s_emb_tiles = heap_caps_malloc((size_t)EMB_RENDER_W * EMB_RENDER_H * 2, MALLOC_CAP_SPIRAM);
     if (s_amb_tiles == NULL || s_radar_tiles == NULL || s_emb_tiles == NULL) {
@@ -6206,7 +6322,7 @@ static void render_detail(void)
     if (sel_ship_get(&sh)) {
         lv_obj_add_flag(s_detail_content, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_detail_empty, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(s_ship_content, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_ship_content);
         if (s_ship_snap_ok && memcmp(&sh, &s_ship_snap, sizeof(sh)) == 0) {
             return;   /* AIS updates arrive every few seconds at most */
         }
@@ -6218,25 +6334,25 @@ static void render_detail(void)
         } else {
             snprintf(nm, sizeof(nm), "MMSI %lu", (unsigned long)sh.mmsi);
         }
-        lv_label_set_text(s_ship_name, nm);
-        lv_label_set_text(s_ship_sub, ship_type_word(sh.stype));
+        label_set_if_changed(s_ship_name, nm);
+        label_set_if_changed(s_ship_sub, ship_type_word(sh.stype));
         char v[40];
         if (settings_get()->metric_units) {
             snprintf(v, sizeof(v), "%.0f km/h", (double)(sh.sog_kt * 1.852f));
         } else {
             snprintf(v, sizeof(v), "%.1f kt", (double)sh.sog_kt);
         }
-        lv_label_set_text(s_ship_vals[0], v);
+        label_set_if_changed(s_ship_vals[0], v);
         snprintf(v, sizeof(v), "%d\xC2\xB0 %s", (int)sh.cog_deg,
                  lang_compass((int)sh.cog_deg));
-        lv_label_set_text(s_ship_vals[1], v);
+        label_set_if_changed(s_ship_vals[1], v);
         snprintf(v, sizeof(v), "%.1f km", (double)sh.dist_km);
-        lv_label_set_text(s_ship_vals[2], v);
-        lv_label_set_text(s_ship_vals[3], sh.dest[0] ? sh.dest : "-");
+        label_set_if_changed(s_ship_vals[2], v);
+        label_set_if_changed(s_ship_vals[3], sh.dest[0] ? sh.dest : "-");
         snprintf(v, sizeof(v), "%lu", (unsigned long)sh.mmsi);
-        lv_label_set_text(s_ship_vals[4], v);
+        label_set_if_changed(s_ship_vals[4], v);
         snprintf(v, sizeof(v), "%.3f %.3f", sh.lat, sh.lon);
-        lv_label_set_text(s_ship_vals[5], v);
+        label_set_if_changed(s_ship_vals[5], v);
         return;
     }
     if (s_ship_content != NULL) {
@@ -6245,10 +6361,10 @@ static void render_detail(void)
     s_ship_snap_ok = false;   /* re-render the ship card on the next select */
     if (s_selected < 0 || s_selected >= s_shown_count) {
         lv_obj_add_flag(s_detail_content, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(s_detail_empty, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_detail_empty);
         return;
     }
-    lv_obj_clear_flag(s_detail_content, LV_OBJ_FLAG_HIDDEN);
+    show_if_hidden(s_detail_content);
     lv_obj_add_flag(s_detail_empty, LV_OBJ_FLAG_HIDDEN);
 
     /* The card rewrites ~25 labels; skip all of it (and the invalidations)
@@ -6263,6 +6379,13 @@ static void render_detail(void)
     uint8_t cfgsig = (uint8_t)((dcfg->theme << 4) |
                                (dcfg->metric_units << 2) | (dcfg->lang & 3));
     int minute = (int)(time(NULL) / 60);
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    static uint32_t flag_gen;
+    if (flag_gen != flags_generation()) {
+        flag_gen = flags_generation();
+        s_det_minute = -1;
+    }
+#endif
     if (minute == s_det_minute && cfgsig == s_det_cfg && s_det_had_logo &&
         memcmp(&s_shown[s_selected], &s_det_snap, sizeof(s_det_snap)) == 0) {
         return;
@@ -6274,21 +6397,23 @@ static void render_detail(void)
     const aircraft_t *ac = &s_shown[s_selected].ac;
     const route_info_t *rt = s_shown[s_selected].route.callsign[0] ? &s_shown[s_selected].route : NULL;
 
-    lv_label_set_text(s_callsign_label, ac->callsign[0] ? ac->callsign : ac->hex);
+    label_set_if_changed(s_callsign_label, ac->callsign[0] ? ac->callsign : ac->hex);
 
     if (s_shown[s_selected].iata[0]) {
-        lv_label_set_text_fmt(s_airline_label, "%s%s%s",
+        char full_name[NAME_LEN + 32];
+        snprintf(full_name, sizeof(full_name), "%s%s%s",
                               s_shown[s_selected].airline,
                               s_shown[s_selected].airline[0] ? "  \xC2\xB7  " : "",
                               s_shown[s_selected].iata);
+        label_set_if_changed(s_airline_label, full_name);
     } else {
-        lv_label_set_text(s_airline_label, s_shown[s_selected].airline);
+        label_set_if_changed(s_airline_label, s_shown[s_selected].airline);
     }
 
     if (ac->type_desc[0]) {
-        lv_label_set_text(s_type_label, ac->type_desc);
+        label_set_if_changed(s_type_label, ac->type_desc);
     } else {
-        lv_label_set_text(s_type_label, ac->type_icao);
+        label_set_if_changed(s_type_label, ac->type_icao);
     }
 
     /* Logo or fallback badge with airline ICAO */
@@ -6296,12 +6421,12 @@ static void render_detail(void)
     const lv_img_dsc_t *logo = code ? logos_get(code) : NULL;
     s_det_had_logo = logo != NULL;
     if (logo != NULL) {
-        lv_img_set_src(s_logo_img, logo);
-        lv_obj_clear_flag(s_logo_img, LV_OBJ_FLAG_HIDDEN);
+        img_src_if_changed(s_logo_img, logo);
+        show_if_hidden(s_logo_img);
         lv_obj_add_flag(s_logo_fallback, LV_OBJ_FLAG_HIDDEN);
     } else {
         lv_obj_add_flag(s_logo_img, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(s_logo_fallback, LV_OBJ_FLAG_HIDDEN);
+        show_if_hidden(s_logo_fallback);
         lv_obj_t *fb_label = lv_obj_get_child(s_logo_fallback, 0);
         char badge[8];
         if (code != NULL) {
@@ -6311,42 +6436,43 @@ static void render_detail(void)
         } else {
             strlcpy(badge, "?", sizeof(badge));
         }
-        lv_label_set_text(fb_label, badge);
+        label_set_if_changed(fb_label, badge);
     }
 
     char buf[96];
     if (rt != NULL && rt->valid) {
-        char lt[8];
-        lv_label_set_text(s_orig_code,
+        char lt[24];
+        label_set_if_changed(s_orig_code,
                           rt->origin.iata[0] ? rt->origin.iata : rt->origin.icao);
         airport_local_time(&rt->origin, lt, sizeof(lt));
         const lv_img_dsc_t *ofl = flags_get(rt->origin.country);
         if (ofl != NULL) {
-            lv_img_set_src(s_orig_flag, ofl);
-            lv_obj_clear_flag(s_orig_flag, LV_OBJ_FLAG_HIDDEN);
+            img_src_if_changed(s_orig_flag, ofl);
+            show_if_hidden(s_orig_flag);
             lv_obj_set_pos(s_orig_city, flags_width(ofl) + UISX(8), s_city_y);
         } else {
             lv_obj_add_flag(s_orig_flag, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_pos(s_orig_city, 0, s_city_y);
         }
-        lv_label_set_text_fmt(s_orig_city, "%s%s%s%s",
+        snprintf(buf, sizeof(buf), "%s%s%s%s",
                               rt->origin.city,
                               rt->origin.country[0] ? " (" : "",
                               rt->origin.country,
                               rt->origin.country[0] ? ")" : "");
-        lv_label_set_text(s_orig_time, lt);
+        label_set_if_changed(s_orig_city, buf);
+        label_set_if_changed(s_orig_time, lt);
         if (lt[0]) {
-            lv_obj_clear_flag(s_orig_time, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_orig_time);
         } else {
             lv_obj_add_flag(s_orig_time, LV_OBJ_FLAG_HIDDEN);
         }
-        lv_label_set_text(s_dest_code,
+        label_set_if_changed(s_dest_code,
                           rt->destination.iata[0] ? rt->destination.iata : rt->destination.icao);
         airport_local_time(&rt->destination, lt, sizeof(lt));
         const lv_img_dsc_t *dfl = flags_get(rt->destination.country);
         if (dfl != NULL) {
-            lv_img_set_src(s_dest_flag, dfl);
-            lv_obj_clear_flag(s_dest_flag, LV_OBJ_FLAG_HIDDEN);
+            img_src_if_changed(s_dest_flag, dfl);
+            show_if_hidden(s_dest_flag);
             int dfw = flags_width(dfl);
             lv_obj_set_pos(s_dest_flag, DTL_W - dfw, s_city_y - 2);
             lv_obj_set_width(s_dest_city, s_dcity_w - dfw - UISX(8));
@@ -6354,14 +6480,15 @@ static void render_detail(void)
             lv_obj_add_flag(s_dest_flag, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_width(s_dest_city, s_dcity_w);
         }
-        lv_label_set_text_fmt(s_dest_city, "%s%s%s%s",
+        snprintf(buf, sizeof(buf), "%s%s%s%s",
                               rt->destination.city,
                               rt->destination.country[0] ? " (" : "",
                               rt->destination.country,
                               rt->destination.country[0] ? ")" : "");
-        lv_label_set_text(s_dest_time, lt);
+        label_set_if_changed(s_dest_city, buf);
+        label_set_if_changed(s_dest_time, lt);
         if (lt[0]) {
-            lv_obj_clear_flag(s_dest_time, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_dest_time);
         } else {
             lv_obj_add_flag(s_dest_time, LV_OBJ_FLAG_HIDDEN);
         }
@@ -6376,19 +6503,19 @@ static void render_detail(void)
         format_eta(eta, sizeof(eta), remaining, ac->gs_kts);
         snprintf(buf, sizeof(buf), L()->km_to_go_fmt,
                  (int)(prog * 100.0), remaining, eta[0] ? "  -  " : "", eta);
-        lv_label_set_text(s_progress_label, buf);
+        label_set_if_changed(s_progress_label, buf);
     } else {
-        lv_label_set_text(s_orig_code, "----");
-        lv_label_set_text(s_orig_city, L()->route_unknown);
+        label_set_if_changed(s_orig_code, "----");
+        label_set_if_changed(s_orig_city, L()->route_unknown);
         lv_obj_set_pos(s_orig_city, 0, s_city_y);
-        lv_label_set_text(s_dest_code, "----");
-        lv_label_set_text(s_dest_city, "");
+        label_set_if_changed(s_dest_code, "----");
+        label_set_if_changed(s_dest_city, "");
         lv_obj_add_flag(s_orig_flag, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_dest_flag, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_orig_time, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_dest_time, LV_OBJ_FLAG_HIDDEN);
         lv_bar_set_value(s_progress_bar, 0, LV_ANIM_OFF);
-        lv_label_set_text(s_progress_label, "");
+        label_set_if_changed(s_progress_label, "");
     }
 
     /* Right-align the destination code and snap the local times to the
@@ -6399,19 +6526,19 @@ static void render_detail(void)
     lv_obj_align_to(s_dest_time, s_dest_code, LV_ALIGN_OUT_LEFT_BOTTOM, -UISX(10), -UISY(6));
 
     if (ac->on_ground) {
-        lv_label_set_text(s_stat_vals[0], L()->ground);
+        label_set_if_changed(s_stat_vals[0], L()->ground);
     } else {
         units_alt(ac->alt_baro_ft, buf, sizeof(buf));
-        lv_label_set_text(s_stat_vals[0], buf);
+        label_set_if_changed(s_stat_vals[0], buf);
     }
     units_speed(ac->gs_kts, buf, sizeof(buf));
-    lv_label_set_text(s_stat_vals[1], buf);
+    label_set_if_changed(s_stat_vals[1], buf);
     units_vrate(ac->baro_rate_fpm, buf, sizeof(buf));
-    lv_label_set_text(s_stat_vals[2], buf);
+    label_set_if_changed(s_stat_vals[2], buf);
     snprintf(buf, sizeof(buf), "%.1f km", ac->dist_nm >= 0 ? ac->dist_nm * 1.852 : 0.0);
-    lv_label_set_text(s_stat_vals[3], buf);
+    label_set_if_changed(s_stat_vals[3], buf);
     snprintf(buf, sizeof(buf), "%.0f\xC2\xB0", (double)ac->track_deg);
-    lv_label_set_text(s_stat_vals[4], buf);
+    label_set_if_changed(s_stat_vals[4], buf);
     char extra[128];
     size_t el = 0;
     extra[0] = '\0';
@@ -6444,12 +6571,18 @@ static void render_detail(void)
                            el ? "  \xC2\xB7  " : "", af);
         }
     }
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    const char *apt = ac->approach;
+    int eta_min = ac->approach_eta;
+    if (apt[0]) {
+#else
     char apt[8];
     int eta_min;
     if (ac->has_pos &&
         runways_approach(ac->lat, ac->lon, ac->track_deg, ac->alt_baro_ft,
                          ac->baro_rate_fpm, ac->gs_kts, apt, sizeof(apt),
                          &eta_min)) {
+#endif
         airport_t ai;
         const char *where = airports_lookup(apt, &ai) && ai.city[0] ? ai.city : apt;
         char ap[64];
@@ -6457,22 +6590,22 @@ static void render_detail(void)
         el += snprintf(extra + el, sizeof(extra) - el, "%s%s",
                        el ? "  \xC2\xB7  " : "", ap);
     }
-    lv_label_set_text(s_extra_label, extra);
+    label_set_if_changed(s_extra_label, extra);
 
     const char *cc = reg_country(ac->reg);
     const lv_img_dsc_t *rfl = ac->reg[0] && cc != NULL ? flags_get(cc) : NULL;
     if (rfl != NULL) {
-        lv_img_set_src(s_reg_flag, rfl);
-        lv_obj_clear_flag(s_reg_flag, LV_OBJ_FLAG_HIDDEN);
+        img_src_if_changed(s_reg_flag, rfl);
+        show_if_hidden(s_reg_flag);
     } else {
         lv_obj_add_flag(s_reg_flag, LV_OBJ_FLAG_HIDDEN);
     }
     if (ac->reg[0] && cc != NULL) {
         /* ASCII only: this tile uses the built-in Montserrat font */
         snprintf(buf, sizeof(buf), "%s (%s)", ac->reg, cc);
-        lv_label_set_text(s_stat_vals[5], buf);
+        label_set_if_changed(s_stat_vals[5], buf);
     } else {
-        lv_label_set_text(s_stat_vals[5], ac->reg[0] ? ac->reg : "-");
+        label_set_if_changed(s_stat_vals[5], ac->reg[0] ? ac->reg : "-");
     }
 
     /* spotter line: where to look + flyover prediction */
@@ -6496,7 +6629,63 @@ static void render_detail(void)
             snprintf(look + n, sizeof(look) - n, L()->cpa_fmt, (int)(t_s / 60), cpa_km);
         }
     }
-    lv_label_set_text(s_look_label, look);
+    label_set_if_changed(s_look_label, look);
+}
+
+static void load_metadata(shown_flight_t *sf)
+{
+    const route_info_t *rt = routes_get_cached(sf->ac.callsign);
+    if (rt != NULL && rt->valid && sf->ac.has_pos &&
+        !geo_route_plausible_dir(rt->origin.lat, rt->origin.lon,
+                                 rt->destination.lat, rt->destination.lon,
+                                 sf->ac.lat, sf->ac.lon,
+                                 sf->ac.track_deg, sf->ac.gs_kts,
+                                 sf->ac.baro_rate_fpm)) {
+        /* Stale/reused callsign in the route DB - don't show nonsense. */
+        rt = NULL;
+    }
+    if (rt != NULL) {
+        sf->route = *rt;
+    } else {
+        memset(&sf->route, 0, sizeof(route_info_t));
+    }
+
+    sf->iata[0] = '\0';
+    const char *fa = faflight_get_cached(sf->ac.callsign);
+    if (fa != NULL && fa[0]) {
+        strlcpy(sf->iata, fa, sizeof(sf->iata));
+    }
+
+    /* Airline display name: route DB first, adsbdb airline lookup second */
+    sf->airline[0] = '\0';
+    if (rt != NULL && rt->valid && rt->airline_name[0]) {
+        strlcpy(sf->airline, rt->airline_name, sizeof(sf->airline));
+    } else {
+        const char *code = airline_code(&sf->ac, rt);
+        const char *name = code ? airlines_get_cached(code) : NULL;
+        if (name != NULL) {
+            strlcpy(sf->airline, name, sizeof(sf->airline));
+        }
+    }
+}
+
+/* The lookup worker can finish several polls later. Decorate the current
+ * positions by callsign without rolling back motion, trails or selection. */
+void ui_refresh_metadata(void)
+{
+    bool changed = false;
+    for (int i = 0; i < s_shown_count; i++) {
+        shown_flight_t before = s_shown[i];
+        load_metadata(&s_shown[i]);
+        if (memcmp(&before, &s_shown[i], sizeof(before))) changed = true;
+    }
+    if (!changed) return;
+    if (s_amb) {
+        render_ambient();
+    } else {
+        render_list_rows();
+        render_right();
+    }
 }
 
 void ui_update(const aircraft_list_t *list)
@@ -6539,39 +6728,7 @@ void ui_update(const aircraft_list_t *list)
     s_shown_count = scoped;
     for (int i = 0; i < s_shown_count; i++) {
         s_shown[i].ac = list->ac[i];
-        const route_info_t *rt = routes_get_cached(list->ac[i].callsign);
-        if (rt != NULL && rt->valid && list->ac[i].has_pos &&
-            !geo_route_plausible_dir(rt->origin.lat, rt->origin.lon,
-                                     rt->destination.lat, rt->destination.lon,
-                                     list->ac[i].lat, list->ac[i].lon,
-                                     list->ac[i].track_deg, list->ac[i].gs_kts,
-                                     list->ac[i].baro_rate_fpm)) {
-            /* Stale/reused callsign in the route DB - don't show nonsense. */
-            rt = NULL;
-        }
-        if (rt != NULL) {
-            s_shown[i].route = *rt;
-        } else {
-            memset(&s_shown[i].route, 0, sizeof(route_info_t));
-        }
-
-        s_shown[i].iata[0] = '\0';
-        const char *fa = faflight_get_cached(list->ac[i].callsign);
-        if (fa != NULL && fa[0]) {
-            strlcpy(s_shown[i].iata, fa, sizeof(s_shown[i].iata));
-        }
-
-        /* Airline display name: route DB first, adsbdb airline lookup second */
-        s_shown[i].airline[0] = '\0';
-        if (rt != NULL && rt->valid && rt->airline_name[0]) {
-            strlcpy(s_shown[i].airline, rt->airline_name, sizeof(s_shown[i].airline));
-        } else {
-            const char *code = airline_code(&s_shown[i].ac, rt);
-            const char *name = code ? airlines_get_cached(code) : NULL;
-            if (name != NULL) {
-                strlcpy(s_shown[i].airline, name, sizeof(s_shown[i].airline));
-            }
-        }
+        load_metadata(&s_shown[i]);
     }
 
     /* Keep selection pinned to the same aircraft across refreshes. */
@@ -6630,12 +6787,58 @@ static bool radar_view_filter(double lat, double lon, float dist_km)
                        settings_get()->radius_nm, &x, &y);
 }
 
+/* The allocator may reuse both descriptor and pixel addresses. */
+static uint32_t s_row_revision[MAX_SHOWN];
+
+static void refresh_row_logo(int row, int idx)
+{
+    lv_obj_t *img = lv_obj_get_child(s_list_rows[row], 4);
+    const shown_flight_t *sf = &s_shown[idx];
+    const char *code = airline_code(&sf->ac, &sf->route);
+    uint32_t revision;
+    const lv_img_dsc_t *logo = code ? logos_get_versioned(code, &revision) : NULL;
+    if (logo) {
+        if (lv_img_get_src(img) != logo || s_row_revision[row] != revision) {
+            lv_img_set_src(img, logo);
+            s_row_revision[row] = revision;
+        }
+        show_if_hidden(img);
+    } else if (!lv_obj_has_flag(img, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(img, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void refresh_logos(void)
+{
+    for (int i = 0; i < s_list_plane_rows; i++) {
+        refresh_row_logo(i, s_row_plane_idx[i]);
+    }
+    if (s_selected < 0 || s_selected >= s_shown_count || s_sel_ship_mmsi) return;
+    if (s_view_mode == VIEW_DETAIL && lv_obj_has_flag(s_logo_img, LV_OBJ_FLAG_HIDDEN)) {
+        const shown_flight_t *sf = &s_shown[s_selected];
+        const char *code = airline_code(&sf->ac, &sf->route);
+        if (code && logos_get(code)) render_detail();
+    } else if (s_view_mode == VIEW_MAP && lv_obj_has_flag(s_mb_logo, LV_OBJ_FLAG_HIDDEN)) {
+        const shown_flight_t *sf = &s_shown[s_selected];
+        const char *code = airline_code(&sf->ac, &sf->route);
+        const lv_img_dsc_t *logo = code ? logos_get(code) : NULL;
+        if (logo) {
+            img_src_if_changed(s_mb_logo, logo);
+            show_if_hidden(s_mb_logo);
+        }
+    } else if (s_view_mode == VIEW_RADAR && s_radar_card.box &&
+               !lv_obj_has_flag(s_radar_card.box, LV_OBJ_FLAG_HIDDEN) &&
+               lv_obj_has_flag(s_radar_card.logo, LV_OBJ_FLAG_HIDDEN)) {
+        render_radar_panel();
+    }
+}
+
 static void render_list_rows(void)
 {
     bool ships_on = settings_get()->ships_enabled;
     if (s_list_mode_btnm != NULL) {
         if (ships_on) {
-            lv_obj_clear_flag(s_list_mode_btnm, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(s_list_mode_btnm);
         } else {
             lv_obj_add_flag(s_list_mode_btnm, LV_OBJ_FLAG_HIDDEN);
         }
@@ -6678,7 +6881,7 @@ static void render_list_rows(void)
         if (i >= n_planes && i - n_planes < n_ships) {
             const ship_t *sh = &ships[i - n_planes];
             lv_obj_t *row = s_list_rows[i];
-            lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(row);
             lv_obj_t *cs_label = lv_obj_get_child(row, 0);
             char nm[24];
             if (sh->name[0]) {
@@ -6704,7 +6907,7 @@ static void render_list_rows(void)
         if (i < n_planes) {
             const aircraft_t *ac = &s_shown[s_row_plane_idx[i]].ac;
             lv_obj_t *row = s_list_rows[i];
-            lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
+            show_if_hidden(row);
 
             lv_obj_t *cs_label = lv_obj_get_child(row, 0);
             label_set_if_changed(cs_label, ac->callsign[0] ? ac->callsign : ac->hex);
@@ -6743,20 +6946,12 @@ static void render_list_rows(void)
                          rrt->destination.iata[0] ? rrt->destination.iata
                                                   : rrt->destination.icao);
                 label_set_if_changed(route_lbl, rtxt);
-                lv_obj_clear_flag(route_lbl, LV_OBJ_FLAG_HIDDEN);
+                show_if_hidden(route_lbl);
             } else {
                 lv_obj_add_flag(route_lbl, LV_OBJ_FLAG_HIDDEN);
             }
 
-            lv_obj_t *logo_img = lv_obj_get_child(row, 4);
-            const char *code = airline_code(ac, &s_shown[s_row_plane_idx[i]].route);
-            const lv_img_dsc_t *logo = code ? logos_get(code) : NULL;
-            if (logo != NULL) {
-                lv_img_set_src(logo_img, logo);
-                lv_obj_clear_flag(logo_img, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(logo_img, LV_OBJ_FLAG_HIDDEN);
-            }
+            refresh_row_logo(i, s_row_plane_idx[i]);
         } else {
             lv_obj_add_flag(s_list_rows[i], LV_OBJ_FLAG_HIDDEN);
         }

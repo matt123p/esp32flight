@@ -40,7 +40,10 @@
 #define UIZOOM(z) ((uint16_t)(LV_HOR_RES < UI_DESIGN_W \
         ? (uint32_t)(z) * LV_HOR_RES / UI_DESIGN_W : (uint32_t)(z)))
 
-#if !defined(ESP_PLATFORM) || CONFIG_CANFLIGHT_BOARD_SUNTON_4827S043 || CONFIG_CANFLIGHT_BOARD_SUNTON_4827S043R
+#if defined(SIMSHOT)
+/* Match the P4-86 firmware, which ships the normal font tier at 720 square. */
+#define UIFONT(big, small) (LV_HOR_RES == 720 && LV_VER_RES == 720 ? (big) : (UI_DOWNSCALE ? (small) : (big)))
+#elif !defined(ESP_PLATFORM) || CONFIG_CANFLIGHT_BOARD_SUNTON_4827S043 || CONFIG_CANFLIGHT_BOARD_SUNTON_4827S043R
 #define UIFONT(big, small) (UI_DOWNSCALE ? (small) : (big))
 #else
 #define UIFONT(big, small) (big)

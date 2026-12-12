@@ -17,6 +17,12 @@
 #include "sdkconfig.h"
 
 #include "flight_data.h"
+#include "metadata_lock.h"
+#include "runways.h"
+#include "poll_schedule.h"
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+#include "freertos/semphr.h"
+#endif
 #include "geolocate.h"
 #include "geocode.h"
 #include "airlines.h"
@@ -558,7 +564,19 @@ static void publish_web_state(const aircraft_list_t *list, const weather_t *wx,
             }
         }
 
-        const route_info_t *rt = routes_get_cached(ac->callsign);
+        route_info_t route;
+        char airline[NAME_LEN] = "", number[16] = "";
+        metadata_lock();
+        const route_info_t *cached = routes_get_cached(ac->callsign);
+        if (cached) route = *cached;
+        char prefix[4] = { ac->callsign[0], ac->callsign[1], ac->callsign[2] };
+        const char *name = airlines_override(prefix);
+        if (!name && flight_is_airline(ac)) name = airlines_get_cached(prefix);
+        if (name) strlcpy(airline, name, sizeof(airline));
+        const char *iata = faflight_get_cached(ac->callsign);
+        if (iata) strlcpy(number, iata, sizeof(number));
+        metadata_unlock();
+        const route_info_t *rt = cached ? &route : NULL;
         bool rt_ok = rt != NULL && rt->valid &&
                      (!ac->has_pos ||
                       geo_route_plausible(rt->origin.lat, rt->origin.lon,
@@ -603,20 +621,10 @@ static void publish_web_state(const aircraft_list_t *list, const weather_t *wx,
                 cJSON_AddStringToObject(jf, "airline", rt->airline_name);
             }
         }
-        if (!cJSON_GetObjectItem(jf, "airline") && strlen(ac->callsign) >= 3) {
-            char code[4] = { ac->callsign[0], ac->callsign[1], ac->callsign[2], '\0' };
-            const char *name = airlines_override(code);
-            if (name == NULL && flight_is_airline(ac)) {
-                name = airlines_get_cached(code);
-            }
-            if (name != NULL && name[0]) {
-                cJSON_AddStringToObject(jf, "airline", name);
-            }
+        if (!cJSON_GetObjectItem(jf, "airline") && airline[0]) {
+            cJSON_AddStringToObject(jf, "airline", airline);
         }
-        const char *iata = faflight_get_cached(ac->callsign);
-        if (iata != NULL && iata[0]) {
-            cJSON_AddStringToObject(jf, "flight_iata", iata);
-        }
+        if (number[0]) cJSON_AddStringToObject(jf, "flight_iata", number);
         if (flight_is_interesting(ac, settings_get()->watch_regs)) {
             cJSON_AddBoolToObject(jf, "interesting", true);
         }
@@ -660,6 +668,7 @@ static void track_events(const char *id, const aircraft_t *ac)
     if (in_air) {
         if (!s_airborne && s_grounded_first) {
             snprintf(title, sizeof(title), "esp32flight: %s took off", id);
+            metadata_lock();
             const route_info_t *rt = routes_get_cached(ac->callsign);
             if (rt != NULL && rt->valid && rt->destination.city[0]) {
                 snprintf(msg, sizeof(msg), "%s is in the air, heading for %s (%s).", id,
@@ -668,6 +677,7 @@ static void track_events(const char *id, const aircraft_t *ac)
             } else {
                 snprintf(msg, sizeof(msg), "%s is in the air.", id);
             }
+            metadata_unlock();
             notify_send(title, msg);
             ui_notice(msg);
         }
@@ -729,6 +739,300 @@ static void extras_task_start(void)
     }
 }
 
+typedef struct {
+    double lat, lon;
+    char city[32], station[5];
+    int64_t last_weather_ms, last_update_check_ms;
+    weather_t wx;
+    app_stats_t stats;
+    bool located;
+} services_t;
+
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+static TaskHandle_t s_enrichment_task;
+static SemaphoreHandle_t s_mail_lock;
+static aircraft_list_t *s_pending, *s_work;
+static int s_pending_scope;
+static bool s_have_pending;
+static app_stats_t s_pending_stats;
+static weather_t s_latest_weather;
+static char s_latest_city[32];
+#endif
+
+static bool enrichment_pending(void)
+{
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    if (s_enrichment_task) {
+        xSemaphoreTake(s_mail_lock, portMAX_DELAY);
+        bool pending = s_have_pending;
+        xSemaphoreGive(s_mail_lock);
+        return pending;
+    }
+#endif
+    return false;
+}
+
+static void enrich_flights(const aircraft_list_t *list, int in_rad_count)
+{
+    int top = list->count < ROUTE_LOOKUP_TOP_N ? list->count : ROUTE_LOOKUP_TOP_N;
+    int lookups = 0;
+    char selected[ICAO_HEX_LEN];
+    metadata_lock();
+    ui_selected_hex(selected, sizeof(selected));
+    metadata_unlock();
+    int first = -1;
+    for (int i = 0; i < top; i++) {
+        if (selected[0] && !strcmp(list->ac[i].hex, selected)) first = i;
+    }
+    /* Selection first, then the nearest rows. The original ordering is
+     * retained for the billed lookup and the UI. */
+    for (int k = -1; k < top && lookups < MAX_ROUTE_LOOKUPS_PER_CYCLE; k++) {
+        int i = k < 0 ? first : k;
+        if (i < 0 || (k >= 0 && i == first)) continue;
+        const aircraft_t *a = &list->ac[i];
+        if (!a->callsign[0]) continue;
+        routes_revalidate(a->callsign, a->lat, a->lon, a->has_pos,
+                          a->track_deg, a->gs_kts, a->baro_rate_fpm);
+        if (routes_get_cached(a->callsign)) continue;
+        if (lookups) vTaskDelay(pdMS_TO_TICKS(250));
+        routes_fetch(a->callsign, a->lat, a->lon, a->has_pos,
+                     a->track_deg, a->gs_kts, a->baro_rate_fpm);
+        lookups++;
+        if (enrichment_pending()) break;
+    }
+
+    /* Airline full names for prefixes the route DBs didn't name */
+    int alookups = 0;
+    for (int i = 0; i < top; i++) {
+        const char *cs = list->ac[i].callsign;
+        if (!flight_is_airline(&list->ac[i])) {
+            continue;
+        }
+        const route_info_t *rt = routes_get_cached(cs);
+        if (rt != NULL && rt->valid && rt->airline_name[0]) {
+            continue;
+        }
+        char code[4] = { cs[0], cs[1], cs[2], '\0' };
+        if (airlines_get_cached(code) == NULL) {
+            airlines_fetch(code);
+            if (++alookups >= 2 || enrichment_pending()) {
+                break;
+            }
+        }
+    }
+
+    /* Commercial flight numbers, when a FlightAware key is set.
+     * Every AeroAPI call is billed (#37): at most one per cycle,
+     * only for the aircraft the user is looking at or one of the
+     * three nearest airliners, never while the screen is dark,
+     * and only inside the monthly budget faflight paces. */
+    if (!enrichment_pending() && faflight_can_fetch() && !ui_screen_dark()) {
+        char selhex[ICAO_HEX_LEN];
+        metadata_lock();
+        ui_selected_hex(selhex, sizeof(selhex));
+        metadata_unlock();
+        int pick = -1;
+        for (int i = 0; i < in_rad_count && selhex[0]; i++) {
+            if (strcmp(list->ac[i].hex, selhex) == 0) {
+                if (flight_is_airline(&list->ac[i]) &&
+                    faflight_get_cached(list->ac[i].callsign) == NULL) {
+                    pick = i;
+                }
+                break;
+            }
+        }
+        for (int i = 0, n = 0; pick < 0 && i < in_rad_count && n < 3; i++) {
+            if (!flight_is_airline(&list->ac[i])) {
+                continue;
+            }
+            n++;
+            if (faflight_get_cached(list->ac[i].callsign) == NULL) {
+                pick = i;
+            }
+        }
+        if (pick >= 0) {
+            faflight_fetch(list->ac[pick].callsign);
+        }
+    }
+}
+
+static void refresh_services(services_t *job)
+{
+    if (!job->located) {
+        job->located = true;
+        if (!job->city[0]) geocode_reverse(job->lat, job->lon, job->city, sizeof(job->city));
+        int offset;
+        if (tz_offset_for("HOME", job->lat, job->lon, &offset)) tz_set_home_offset(offset);
+    }
+    int64_t tick_ms = esp_timer_get_time() / 1000;
+    if (job->last_update_check_ms < 0 || tick_ms - job->last_update_check_ms > 24LL * 3600 * 1000) {
+        check_updates();
+        job->last_update_check_ms = tick_ms;
+    }
+    /* Weather for the header, refreshed every 15 min */
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (job->last_weather_ms < 0 || now_ms - job->last_weather_ms > 15 * 60 * 1000) {
+        bool wx_fetched = weather_fetch(job->lat, job->lon, &job->wx) == ESP_OK;
+        if (wx_fetched) {
+            /* Daylight saving: the home offset was only looked up at
+             * boot, so the clock stayed an hour off after the change
+             * until a restart. The weather answer carries today's
+             * offset; follow it within 15 min. */
+            if (job->wx.has_offset &&
+                (!tz_home_known() || job->wx.utc_offset_s != tz_home_offset())) {
+                ESP_LOGI(TAG, "home UTC offset now %d s", job->wx.utc_offset_s);
+                tz_set_home_offset(job->wx.utc_offset_s);
+            }
+            char wbuf[96];
+            bool fahr = settings_get()->temp_f;
+            float temp = fahr ? job->wx.temp_c * 9.0f / 5.0f + 32.0f : job->wx.temp_c;
+            /* wind before the description so truncation trims words, not data */
+            snprintf(wbuf, sizeof(wbuf), "%s %.0f\xC2\xB0%s  \xEF\x9C\xAE %s %.0f  %s",
+                     weather_icon_str(job->wx.code), (double)temp, fahr ? "F" : "C",
+                     job->wx.wind_dir_deg >= 0 ? lang_compass(job->wx.wind_dir_deg) : "",
+                     (double)job->wx.wind_kmh, lang_weather_desc(job->wx.code));
+            if (lvgl_port_lock(1000)) {
+                ui_set_weather(wbuf);
+                lvgl_port_unlock();
+            }
+        }
+        if (job->station[0] != '\0') {
+            metar_fetch(job->station);
+            if (settings_get()->taf_enabled) {
+                taf_fetch(job->station);
+            }
+        }
+        time_t dnow = time(NULL);
+        if (dnow > 1600000000) {
+            time_t l = dnow + (tz_home_known() ? tz_home_offset() : 0);
+            struct tm tm;
+            gmtime_r(&l, &tm);
+            char date[24];
+            snprintf(date, sizeof(date), "%04d-%02d-%02d",
+                     (tm.tm_year + 1900) % 10000, (tm.tm_mon + 1) % 100,
+                     tm.tm_mday % 100);
+            dailystats_update(date, job->stats.unique, job->stats.max_alt_ft,
+                              (int)job->stats.max_gs_kt, (int)job->stats.max_dist_km);
+        }
+        /* a failed fetch (Wi-Fi blip, API hiccup) retries in 2 min
+         * instead of leaving the header without weather for 15 */
+        job->last_weather_ms = wx_fetched ? now_ms : now_ms - 13 * 60 * 1000;
+    }
+}
+
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+static void enrichment_task(void *arg)
+{
+    services_t *job = arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        xSemaphoreTake(s_mail_lock, portMAX_DELAY);
+        if (!s_have_pending) {
+            xSemaphoreGive(s_mail_lock);
+            continue;
+        }
+        aircraft_list_t *swap = s_work;
+        s_work = s_pending;
+        s_pending = swap;
+        int scope = s_pending_scope;
+        job->stats = s_pending_stats;
+        s_have_pending = false;
+        xSemaphoreGive(s_mail_lock);
+
+        int64_t start = esp_timer_get_time();
+        enrich_flights(s_work, scope);
+        metadata_lock();
+        ui_refresh_metadata();
+        metadata_unlock();
+        refresh_services(job);
+        xSemaphoreTake(s_mail_lock, portMAX_DELAY);
+        s_latest_weather = job->wx;
+        strlcpy(s_latest_city, job->city, sizeof(s_latest_city));
+        xSemaphoreGive(s_mail_lock);
+        ESP_LOGD(TAG, "enrichment and services %d ms",
+                 (int)((esp_timer_get_time() - start) / 1000));
+    }
+}
+
+static void start_enrichment(services_t *job)
+{
+    s_pending = heap_caps_calloc(1, sizeof(*s_pending), MALLOC_CAP_SPIRAM);
+    s_work = heap_caps_calloc(1, sizeof(*s_work), MALLOC_CAP_SPIRAM);
+    s_mail_lock = xSemaphoreCreateMutex();
+    if (s_mail_lock && s_work && s_pending &&
+        xTaskCreatePinnedToCore(enrichment_task, "flight_meta", 10240, job, 3,
+                                &s_enrichment_task, 0) == pdPASS) return;
+    free(s_pending);
+    free(s_work);
+    if (s_mail_lock) vSemaphoreDelete(s_mail_lock);
+    s_enrichment_task = NULL;
+    ESP_LOGW(TAG, "No enrichment worker, falling back to serial lookups");
+}
+#endif
+
+static int scoped_count(const aircraft_list_t *list, int radius_nm, bool tracking)
+{
+    if (tracking) return list->count;
+    int n = 0;
+    while (n < list->count && list->ac[n].dist_nm <= radius_nm) n++;
+    return n;
+}
+
+static void filter_airport(aircraft_list_t *list, const settings_t *cfg)
+{
+    const char *apt = cfg->filter_airport;
+    if (!apt[0]) return;
+    int w = 0;
+    metadata_lock();
+    for (int i = 0; i < list->count; i++) {
+        const route_info_t *rt = routes_get_cached(list->ac[i].callsign);
+        bool match = rt && rt->valid &&
+            (!strcasecmp(rt->origin.icao, apt) || !strcasecmp(rt->origin.iata, apt) ||
+             !strcasecmp(rt->destination.icao, apt) || !strcasecmp(rt->destination.iata, apt));
+        if (match != cfg->filter_apt_exclude) list->ac[w++] = list->ac[i];
+    }
+    metadata_unlock();
+    list->count = w;
+}
+
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+/* Coalesce fast merges into one redraw. If an optional source stalls,
+ * show primary positions once and let the final list fill in the gaps.
+ * UI lock protects the staged copy, the timer, and cancellation. */
+static aircraft_list_t *s_preview;
+static lv_timer_t *s_preview_timer;
+
+static void preview_cb(lv_timer_t *timer)
+{
+    lv_timer_pause(timer);
+    char selected[ICAO_HEX_LEN];
+    ui_selected_hex(selected, sizeof(selected));
+    /* Preserve a tapped aircraft that only the secondary feed sees. */
+    if (selected[0]) {
+        int i = 0;
+        while (i < s_preview->count && strcmp(selected, s_preview->ac[i].hex)) i++;
+        if (i == s_preview->count) return;
+    }
+    ui_update(s_preview);
+}
+
+static void stage_preview(const aircraft_list_t *primary)
+{
+    if (settings_get()->filter_airport[0]) return;
+    if (!s_preview) s_preview = heap_caps_malloc(sizeof(*s_preview), MALLOC_CAP_SPIRAM);
+    if (!s_preview || !lvgl_port_lock(50)) return;
+    *s_preview = *primary;
+    if (!s_preview_timer) s_preview_timer = lv_timer_create(preview_cb, 350, NULL);
+    if (s_preview_timer) {
+        lv_timer_reset(s_preview_timer);
+        lv_timer_resume(s_preview_timer);
+    }
+    lvgl_port_unlock();
+}
+#else
+#define stage_preview NULL
+#endif
+
 static void flight_task(void *arg)
 {
     if (settings_get()->wifi_ssid[0]) {
@@ -767,24 +1071,24 @@ static void flight_task(void *arg)
         set_status(L()->geo_retry);
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
-    if (city[0] == '\0') {
-        /* fixed coordinates carry no name - resolve one from the map */
-        geocode_reverse(lat, lon, city, sizeof(city));
-    }
-
-    /* Clock + ETA follow the device's location, wherever it is */
-    int home_off;
-    if (tz_offset_for("HOME", lat, lon, &home_off)) {
-        tz_set_home_offset(home_off);
-    }
     if (lvgl_port_lock(1000)) {
         ui_set_home(lat, lon);
         lvgl_port_unlock();
     }
     airspace_preload(lat, lon);   /* stored outlines show at once */
 
-    static char metar_station[5];
-    airports_nearest(lat, lon, metar_station);
+    static services_t services = { .last_weather_ms = -1, .last_update_check_ms = -1 };
+    services.lat = lat;
+    services.lon = lon;
+    strlcpy(services.city, city, sizeof(services.city));
+    airports_nearest(lat, lon, services.station);
+    bool async = false;
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    start_enrichment(&services);
+    obslog_start();
+    notify_start();
+    async = s_enrichment_task != NULL;
+#endif
 
     mqtt_pub_start();
 
@@ -798,15 +1102,9 @@ static void flight_task(void *arg)
 
     int radius_nm = settings_get()->radius_nm;
     int consecutive_failures = 0;
-    /* First cycle goes straight to the aircraft fetch: the update check,
-     * weather and METAR are each a 1-3 s TLS handshake, and running them
-     * first kept the screen on "waiting for aircraft" for a minute. They
-     * start on the next cycle, once planes are up (or after 3 dry runs). */
+    /* Defer optional requests until after first positions or three dry runs. */
     bool primed = false;
-    bool first_shown = false;
     int fetch_attempts = 0;
-    int64_t last_weather_ms = -1;
-    int64_t last_update_check_ms = -1;
     static weather_t wx;
 #ifdef APKFLIGHT
     /* App build applies settings live (no restart): re-resolve location and
@@ -816,6 +1114,9 @@ static void flight_task(void *arg)
 #endif
     while (true) {
         int64_t tick_ms = esp_timer_get_time() / 1000;
+        static int64_t previous_poll;
+        if (previous_poll) ESP_LOGD(TAG, "poll interval %d ms", (int)(tick_ms - previous_poll));
+        previous_poll = tick_ms;
 #ifdef APKFLIGHT
         /* App in the background: no network at all until it is back on
          * screen (no traffic, no billed lookups, no battery drain). */
@@ -847,39 +1148,36 @@ static void flight_task(void *arg)
                     ui_set_home(lat, lon);
                     lvgl_port_unlock();
                 }
-                airports_nearest(lat, lon, metar_station);
-                last_weather_ms = -1;   /* refresh weather for the new spot */
+                services.lat = lat;
+                services.lon = lon;
+                strlcpy(services.city, city, sizeof(services.city));
+                airports_nearest(lat, lon, services.station);
+                services.last_weather_ms = -1;   /* refresh weather for the new spot */
             }
             radius_nm = settings_get()->radius_nm;
-            last_weather_ms = -1;
+            services.last_weather_ms = -1;
         }
 #endif
-        /* Fetch wide enough to fill the entire 1024x600 map rectangle (corners
-         * are ~2.15x the vertical radius_nm span); services below stay scoped
-         * to the configured radius_nm while Radar and Ambient draw full-screen. */
         /* A wide area over a busy region can outgrow the download buffer
          * (the reply gets cut and fails to parse); then fall back to the
          * plain radius for 30 minutes instead of showing an empty sky. */
         static int64_t s_wide_off_until_ms;
         bool wide = settings_get()->wide_traffic && tick_ms >= s_wide_off_until_ms;
-        int fetch_radius_nm = wide ? (int)(radius_nm * 2.15f + 0.99f) : radius_nm;
+        float scale = 2.15f;
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+        if (wide && lvgl_port_lock(100)) {
+            scale = ui_traffic_scale();
+            lvgl_port_unlock();
+        }
+#endif
+        int fetch_radius_nm = wide ? (int)ceilf(radius_nm * scale) : radius_nm;
         if (fetch_radius_nm > 250) {
             fetch_radius_nm = 250;
         }
         if (fetch_radius_nm < radius_nm) {
             fetch_radius_nm = radius_nm;
         }
-        /* Aircraft first: everything else (weather, layers, update check)
-         * runs after the fetch + render, so it can never delay positions. */
-        esp_err_t err = flight_fetch_nearby(lat, lon, fetch_radius_nm, list);
-        if (err != ESP_OK && fetch_radius_nm > radius_nm) {
-            err = flight_fetch_nearby(lat, lon, radius_nm, list);
-            if (err == ESP_OK) {
-                ESP_LOGW(TAG, "wide fetch (%d nm) failed, %d nm works: wide traffic off for 30 min",
-                         fetch_radius_nm, radius_nm);
-                s_wide_off_until_ms = tick_ms + 30 * 60 * 1000;
-            }
-        }
+        esp_err_t err = ESP_FAIL;
         /* Track mode (one flight anywhere, e.g. family on board): when it
          * is in the air the screen shows only that flight, otherwise the
          * normal sky with a note in the header. A miss is re-asked once a
@@ -894,6 +1192,7 @@ static void flight_task(void *arg)
                     aircraft_t tac;
                     s_track_found = flight_fetch_track(tc->track_id, lat, lon, &tac) == ESP_OK;
                     if (s_track_found) {
+                        list->fetched_at_ms = esp_timer_get_time() / 1000;
                         list->ac[0] = tac;
                         list->count = 1;
                         err = ESP_OK;
@@ -908,10 +1207,32 @@ static void flight_task(void *arg)
                 s_track_next_ms = 0;
             }
         }
+        if (!tracking) {
+            err = flight_fetch_nearby(lat, lon, fetch_radius_nm, list, stage_preview);
+            if ((err == ESP_ERR_NO_MEM || err == ESP_ERR_INVALID_RESPONSE) &&
+                fetch_radius_nm > radius_nm) {
+                err = flight_fetch_nearby(lat, lon, radius_nm, list, stage_preview);
+                if (err == ESP_OK) {
+                    ESP_LOGW(TAG, "wide fetch (%d nm) failed, %d nm works: wide traffic off for 30 min",
+                             fetch_radius_nm, radius_nm);
+                    s_wide_off_until_ms = tick_ms + 30 * 60 * 1000;
+                    fetch_radius_nm = radius_nm;
+                }
+            }
+        }
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+        if (s_preview_timer && lvgl_port_lock(-1)) {
+            lv_timer_pause(s_preview_timer);
+            lvgl_port_unlock();
+        }
+#endif
         fetch_attempts++;
         if (!primed && (err == ESP_OK || fetch_attempts >= 3)) {
             primed = true;   /* don't starve weather forever on a bad link */
-            ui_prewarm_ambient();   /* cache the screensaver map while PSRAM is fresh */
+            if (lvgl_port_lock(1000)) {
+                ui_prewarm_ambient();
+                lvgl_port_unlock();
+            }
         }
         if (err == ESP_OK) {
             consecutive_failures = 0;
@@ -933,165 +1254,50 @@ static void flight_task(void *arg)
                 list->count = w;
             }
 
-            /* The airport filter must run before the early render below or
-             * to-be-hidden flights would flash on screen every cycle. It
-             * judges from cached routes only, so it costs nothing; routes
-             * fetched later this cycle take effect next cycle. */
-            const char *fapt0 = settings_get()->filter_airport;
-            if (fapt0[0] != '\0' && !tracking) {
-                int w = 0;
-                bool excl = settings_get()->filter_apt_exclude;
-                for (int i = 0; i < list->count; i++) {
-                    const route_info_t *rt = routes_get_cached(list->ac[i].callsign);
-                    bool match = rt != NULL && rt->valid &&
-                        (strcasecmp(rt->origin.icao, fapt0) == 0 ||
-                         strcasecmp(rt->origin.iata, fapt0) == 0 ||
-                         strcasecmp(rt->destination.icao, fapt0) == 0 ||
-                         strcasecmp(rt->destination.iata, fapt0) == 0);
-                    /* "show only": unknown routes hidden; "hide": kept */
-                    if (excl ? !match : match) {
-                        list->ac[w++] = list->ac[i];
-                    }
-                }
-                list->count = w;
+            /* Resolve routes even for currently hidden flights, otherwise
+             * an include-only airport filter never discovers new matches. */
+            int scope = scoped_count(list, radius_nm, tracking);
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+            if (async) {
+                xSemaphoreTake(s_mail_lock, portMAX_DELAY);
+                s_have_pending = false;
+                *s_pending = *list;
+                s_pending_scope = scope;
+                wx = s_latest_weather;
+                if (s_latest_city[0]) strlcpy(city, s_latest_city, sizeof(city));
+                xSemaphoreGive(s_mail_lock);
             }
-
-            /* How many enrichment lookups this cycle will actually hit the
-             * network decides whether an early render pays off: with a warm
-             * cache the cycle finishes in milliseconds anyway. */
-            int top = list->count < ROUTE_LOOKUP_TOP_N ? list->count : ROUTE_LOOKUP_TOP_N;
-            int pending = 0;
-            for (int i = 0; i < top; i++) {
-                const aircraft_t *ac = &list->ac[i];
-                if (ac->callsign[0] == '\0') {
-                    continue;
+#endif
+            if (!async) {
+                bool missing = false;
+                for (int i = 0; i < list->count && !missing; i++) {
+                    const char *cs = list->ac[i].callsign;
+                    missing = cs[0] && !routes_get_cached(cs);
                 }
-                /* evict cached routes the current geometry refutes */
-                routes_revalidate(ac->callsign, ac->lat, ac->lon, ac->has_pos,
-                                  ac->track_deg, ac->gs_kts, ac->baro_rate_fpm);
-                if (routes_get_cached(ac->callsign) == NULL) {
-                    pending++;
-                }
-            }
-            int full_count = list->count;
-            int in_rad_count = full_count;
-            if (!tracking) {
-                in_rad_count = 0;
-                while (in_rad_count < full_count &&
-                       list->ac[in_rad_count].dist_nm <= (float)radius_nm) {
-                    in_rad_count++;
-                }
-            }
-            bool early_render = (pending > 0 || !first_shown) && list->count > 0;
-            if (early_render) {
-                /* Fresh positions hit the screen before route enrichment:
-                 * one slow route DB otherwise holds the whole frame back. */
-                first_shown = true;
-                if (lvgl_port_lock(2000)) {
+                if (!cfg->filter_airport[0] && missing && lvgl_port_lock(1000)) {
                     ui_update(list);
                     lvgl_port_unlock();
                 }
-                list->count = in_rad_count;
-                publish_web_state(list, &wx, lat, lon, city, radius_nm);
-                list->count = full_count;
+                enrich_flights(list, scope);
             }
-
-            int lookups = 0;
-            for (int i = 0; i < top && lookups < MAX_ROUTE_LOOKUPS_PER_CYCLE; i++) {
-                const char *cs = list->ac[i].callsign;
-                if (cs[0] != '\0' && routes_get_cached(cs) == NULL) {
-                    routes_fetch(cs, list->ac[i].lat, list->ac[i].lon, list->ac[i].has_pos,
-                                 list->ac[i].track_deg, list->ac[i].gs_kts,
-                                 list->ac[i].baro_rate_fpm);
-                    lookups++;
-                    if (lookups < MAX_ROUTE_LOOKUPS_PER_CYCLE && lookups < pending) {
-                        vTaskDelay(pdMS_TO_TICKS(250));   /* pace the APIs, skip after the last */
-                    }
-                }
+            if (!tracking) filter_airport(list, cfg);
+            int full_count = list->count;
+            int in_rad_count = scoped_count(list, radius_nm, tracking);
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+            /* Approach geometry is CPU work, never do it during a tap. */
+            for (int i = 0; i < in_rad_count; i++) {
+                aircraft_t *a = &list->ac[i];
+                if (a->has_pos) runways_approach(a->lat, a->lon, a->track_deg,
+                    a->alt_baro_ft, a->baro_rate_fpm, a->gs_kts, a->approach,
+                    sizeof(a->approach), &a->approach_eta);
             }
-
-            /* Airline full names for prefixes the route DBs didn't name */
-            int alookups = 0;
-            for (int i = 0; i < top; i++) {
-                const char *cs = list->ac[i].callsign;
-                if (!flight_is_airline(&list->ac[i])) {
-                    continue;
-                }
-                const route_info_t *rt = routes_get_cached(cs);
-                if (rt != NULL && rt->valid && rt->airline_name[0]) {
-                    continue;
-                }
-                char code[4] = { cs[0], cs[1], cs[2], '\0' };
-                if (airlines_get_cached(code) == NULL) {
-                    airlines_fetch(code);
-                    if (++alookups >= 2) {
-                        break;
-                    }
-                }
-            }
-
-            /* Commercial flight numbers, when a FlightAware key is set.
-             * Every AeroAPI call is billed (#37): at most one per cycle,
-             * only for the aircraft the user is looking at or one of the
-             * three nearest airliners, never while the screen is dark,
-             * and only inside the monthly budget faflight paces. */
-            if (faflight_can_fetch() && !ui_screen_dark()) {
-                char selhex[ICAO_HEX_LEN];
-                ui_selected_hex(selhex, sizeof(selhex));
-                int pick = -1;
-                for (int i = 0; i < in_rad_count && selhex[0]; i++) {
-                    if (strcmp(list->ac[i].hex, selhex) == 0) {
-                        if (flight_is_airline(&list->ac[i]) &&
-                            faflight_get_cached(list->ac[i].callsign) == NULL) {
-                            pick = i;
-                        }
-                        break;
-                    }
-                }
-                for (int i = 0, n = 0; pick < 0 && i < in_rad_count && n < 3; i++) {
-                    if (!flight_is_airline(&list->ac[i])) {
-                        continue;
-                    }
-                    n++;
-                    if (faflight_get_cached(list->ac[i].callsign) == NULL) {
-                        pick = i;
-                    }
-                }
-                if (pick >= 0) {
-                    faflight_fetch(list->ac[pick].callsign);
-                }
-            }
-
-            /* airport filter runs after the route lookups above, because it
-             * can only judge flights whose route is already known */
-            const char *fapt = settings_get()->filter_airport;
-            if (fapt[0] != '\0' && !tracking) {
-                int w = 0;
-                bool excl = settings_get()->filter_apt_exclude;
-                for (int i = 0; i < list->count; i++) {
-                    const route_info_t *rt = routes_get_cached(list->ac[i].callsign);
-                    bool match = rt != NULL && rt->valid &&
-                        (strcasecmp(rt->origin.icao, fapt) == 0 ||
-                         strcasecmp(rt->origin.iata, fapt) == 0 ||
-                         strcasecmp(rt->destination.icao, fapt) == 0 ||
-                         strcasecmp(rt->destination.iata, fapt) == 0);
-                    /* "show only": unknown routes hidden; "hide": kept */
-                    if (excl ? !match : match) {
-                        list->ac[w++] = list->ac[i];
-                    }
-                }
-                list->count = w;
-                full_count = w;
-                in_rad_count = 0;
-                while (in_rad_count < full_count &&
-                       list->ac[in_rad_count].dist_nm <= (float)radius_nm) {
-                    in_rad_count++;
-                }
-            }
-
+#endif
             /* Trails and map sprites see the full visible screen; stats,
              * alerts, status count, web list, and MQTT stay scoped to radius_nm. */
-            trails_update(list);
+            if (lvgl_port_lock(-1)) {
+                trails_update(list);
+                lvgl_port_unlock();
+            }
 
             list->count = in_rad_count;
             stats_update(list);
@@ -1122,13 +1328,14 @@ static void flight_task(void *arg)
                 ui_set_status(status);
                 ui_update(list);
                 lvgl_port_unlock();
+                ESP_LOGI(TAG, "positions: %d aircraft in %d ms (%s, %d NM)",
+                         full_count, (int)(esp_timer_get_time() / 1000 - tick_ms),
+                         tracking ? "tracked" : "nearby", tracking ? 0 : fetch_radius_nm);
+            } else {
+                ESP_LOGW(TAG, "positions skipped: UI busy");
             }
-            /* the early publish already carried this cycle's positions;
-             * repeat only when enrichment could have changed anything */
             list->count = in_rad_count;
-            if (!early_render || lookups > 0) {
-                publish_web_state(list, &wx, lat, lon, city, radius_nm);
-            }
+            publish_web_state(list, &wx, lat, lon, city, radius_nm);
 
             /* Home Assistant state. FlightAware usage rides along so the
              * monthly calls and their estimated cost show up as sensors. */
@@ -1162,71 +1369,37 @@ static void flight_task(void *arg)
             }
         }
 
-        /* Housekeeping after the aircraft are on screen (still gated by
-         * primed so a dead link does not starve the first fetch retries). */
-        if (primed && (last_update_check_ms < 0 || tick_ms - last_update_check_ms > 24LL * 3600 * 1000)) {
-            check_updates();
-            last_update_check_ms = tick_ms;
-        }
-        /* Weather for the header, refreshed every 15 min */
-        int64_t now_ms = esp_timer_get_time() / 1000;
-        if (primed && (last_weather_ms < 0 || now_ms - last_weather_ms > 15 * 60 * 1000)) {
-            bool wx_fetched = weather_fetch(lat, lon, &wx) == ESP_OK;
-            if (wx_fetched) {
-                /* Daylight saving: the home offset was only looked up at
-                 * boot, so the clock stayed an hour off after the change
-                 * until a restart. The weather answer carries today's
-                 * offset; follow it within 15 min. */
-                if (wx.has_offset &&
-                    (!tz_home_known() || wx.utc_offset_s != tz_home_offset())) {
-                    ESP_LOGI(TAG, "home UTC offset now %d s", wx.utc_offset_s);
-                    tz_set_home_offset(wx.utc_offset_s);
-                }
-                char wbuf[96];
-                bool fahr = settings_get()->temp_f;
-                float temp = fahr ? wx.temp_c * 9.0f / 5.0f + 32.0f : wx.temp_c;
-                /* wind before the description so truncation trims words, not data */
-                snprintf(wbuf, sizeof(wbuf), "%s %.0f\xC2\xB0%s  \xEF\x9C\xAE %s %.0f  %s",
-                         weather_icon_str(wx.code), (double)temp, fahr ? "F" : "C",
-                         wx.wind_dir_deg >= 0 ? lang_compass(wx.wind_dir_deg) : "",
-                         (double)wx.wind_kmh, lang_weather_desc(wx.code));
-                if (lvgl_port_lock(1000)) {
-                    ui_set_weather(wbuf);
-                    lvgl_port_unlock();
-                }
-            }
-            if (metar_station[0] != '\0') {
-                metar_fetch(metar_station);
-                if (settings_get()->taf_enabled) {
-                    taf_fetch(metar_station);
-                }
-            }
-            time_t dnow = time(NULL);
-            if (dnow > 1600000000) {
-                time_t l = dnow + (tz_home_known() ? tz_home_offset() : 0);
-                struct tm tm;
-                gmtime_r(&l, &tm);
-                char date[24];
-                snprintf(date, sizeof(date), "%04d-%02d-%02d",
-                         (tm.tm_year + 1900) % 10000, (tm.tm_mon + 1) % 100,
-                         tm.tm_mday % 100);
-                dailystats_update(date, s_stats.unique, s_stats.max_alt_ft,
-                                  (int)s_stats.max_gs_kt, (int)s_stats.max_dist_km);
-            }
-            /* a failed fetch (Wi-Fi blip, API hiccup) retries in 2 min
-             * instead of leaving the header without weather for 15 */
-            last_weather_ms = wx_fetched ? now_ms : now_ms - 13 * 60 * 1000;
-        }
         if (primed) {
             /* the optional layers run in their own task: their first
              * fetches (ISS elements, sondes, satellites) took 90 s on an
              * S3 and the planes stood still meanwhile */
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+            if (async) {
+                xSemaphoreTake(s_mail_lock, portMAX_DELAY);
+                if (err != ESP_OK) {
+                    s_pending->count = 0;
+                    s_pending_scope = 0;
+                }
+                flight_stats_get(&s_pending_stats);
+                s_have_pending = true;
+                xSemaphoreGive(s_mail_lock);
+                xTaskNotifyGive(s_enrichment_task);
+            } else
+#endif
+            {
+                flight_stats_get(&services.stats);
+                refresh_services(&services);
+                wx = services.wx;
+                strlcpy(city, services.city, sizeof(city));
+            }
             s_x_lat = lat;
             s_x_lon = lon;
             extras_task_start();
         }
 
-        vTaskDelay(pdMS_TO_TICKS(CONFIG_CANFLIGHT_POLL_SECONDS * 1000));
+        int64_t now = esp_timer_get_time() / 1000;
+        int wait = poll_wait_ms(tick_ms, now, CONFIG_CANFLIGHT_POLL_SECONDS * 1000);
+        vTaskDelay(pdMS_TO_TICKS(wait));
     }
 }
 

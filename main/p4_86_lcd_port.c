@@ -70,7 +70,10 @@ static IRAM_ATTR bool transfer_done(esp_lcd_panel_handle_t panel,
 
 void tab5_lcd_wait_trans_done(void)
 {
-    xSemaphoreTake(s_transfer_done, portMAX_DELAY);
+    /* A missing interrupt leaves DMA ownership uncertain. Never return a
+     * potentially live buffer to LVGL, or wedge touch indefinitely. */
+    ESP_ERROR_CHECK(xSemaphoreTake(s_transfer_done, pdMS_TO_TICKS(1000)) == pdTRUE
+                    ? ESP_OK : ESP_ERR_TIMEOUT);
 }
 
 static void panel_init(void)

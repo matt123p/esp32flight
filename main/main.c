@@ -9,6 +9,7 @@
 #include "lvgl.h"
 
 #include "airports.h"
+#include "runways.h"
 #include "types.h"
 #include "flight_task.h"
 #include "logos.h"
@@ -73,6 +74,9 @@ void app_main(void)
     logos_init();
     airports_init();
     types_init();
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    runways_init();  /* before the tile and aircraft workers share it */
+#endif
     tilemap_init();
     /* pre-decode both world maps so map opens never decode PNGs at draw time */
     ui_map_get_image();

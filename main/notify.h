@@ -1,5 +1,8 @@
 #pragma once
 
-/* Push notification via ntfy.sh. No-op when no topic is configured.
- * Blocking; call from a network task. Title should be plain ASCII. */
+/* Start the P4-86 delivery worker before network tasks. */
+void notify_start(void);
+
+/* Keep the local log and optionally send via ntfy/webhook.
+ * May block under backpressure. Title should be plain ASCII. */
 void notify_send(const char *title, const char *message);

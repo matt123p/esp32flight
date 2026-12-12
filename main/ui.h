@@ -22,6 +22,8 @@ void ui_set_list_mode(int mode);   /* 0 planes, 1 ships, 2 all */
  * whether the night schedule has the backlight off. Racy reads of small
  * values, good enough for scheduling network lookups. */
 void ui_ambient_dismiss(void);   /* close the screensaver if up; under the LVGL lock */
+const char *ui_perf_view(void);
+float ui_traffic_scale(void);
 void ui_selected_hex(char *out, size_t n);
 bool ui_screen_dark(void);
 
@@ -49,3 +51,5 @@ void ui_set_home(double lat, double lon);
 /* Replace displayed flight data. Routes are looked up via routes_get_cached
  * and snapshotted, so later touch interactions don't race the network task. */
 void ui_update(const aircraft_list_t *list);
+void ui_refresh_metadata(void);
+void ui_yield_ambient_prefetch(void);

@@ -1,4 +1,5 @@
 #include "logos.h"
+#include "flags.h"
 #include "esp_http_client.h"
 #include <errno.h>
 
@@ -17,7 +18,11 @@
 
 static const char *TAG = "logos";
 
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+#define LOGO_CACHE_SIZE 64
+#else
 #define LOGO_CACHE_SIZE 24
+#endif
 
 /* Logos missing from the bundled set (small-flash builds carry only the
  * most common carriers) are fetched on demand from the companion repo and
@@ -29,7 +34,6 @@ static const char *TAG = "logos";
 
 static char s_miss[LOGO_MISS_MAX][4];
 static int  s_miss_n;
-static char s_fetching[4];
 static volatile bool s_fetch_busy;
 
 /* Index of logos available in the online repo (bundled as
@@ -89,6 +93,7 @@ typedef struct {
     uint8_t     *data;
     lv_img_dsc_t dsc;
     uint32_t     last_used;
+    uint32_t     revision;
     bool         used;
 } logo_entry_t;
 
@@ -129,9 +134,11 @@ static bool miss_known(const char *icao)
 
 static void miss_remember(const char *icao)
 {
+    if (!lvgl_port_lock(-1)) return;
     if (s_miss_n < LOGO_MISS_MAX && !miss_known(icao)) {
         strlcpy(s_miss[s_miss_n++], icao, 4);
     }
+    lvgl_port_unlock();
 }
 
 static void cache_insert(const char *icao, uint8_t *bmp, unsigned w, unsigned h);
@@ -193,9 +200,14 @@ static void logo_fetch_task(void *arg)
 {
     char icao[4];
     while (queue_pop(icao)) {
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+        if (!icao[2]) {
+            flags_load(icao);
+            continue;
+        }
+#endif
         logo_load_one(icao);
     }
-    s_fetch_busy = false;
     vTaskDelete(NULL);
 }
 
@@ -276,6 +288,7 @@ static void logo_load_one(const char *icao)
 #define LOGO_Q_LEN 12
 static char s_logo_q[LOGO_Q_LEN][4];
 static volatile int s_q_head, s_q_count;
+static char s_loading[4];
 static portMUX_TYPE s_q_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t s_logo_gen;   /* bumped on every cache insert */
 
@@ -288,8 +301,13 @@ static bool queue_pop(char *out)
 {
     bool got = false;
     portENTER_CRITICAL(&s_q_mux);
+    if (s_q_count == 0) {
+        s_fetch_busy = false;
+        s_loading[0] = 0;
+    }
     if (s_q_count > 0) {
         memcpy(out, s_logo_q[s_q_head], 4);
+        memcpy(s_loading, out, 4);
         s_q_head = (s_q_head + 1) % LOGO_Q_LEN;
         s_q_count--;
         got = true;
@@ -298,13 +316,13 @@ static bool queue_pop(char *out)
     return got;
 }
 
-static void logo_fetch_want(const char *icao)
+void logo_fetch_want(const char *icao)
 {
     if (miss_known(icao)) {
         return;
     }
     portENTER_CRITICAL(&s_q_mux);
-    bool queued = false;
+    bool queued = !memcmp(s_loading, icao, 4);
     for (int i = 0; i < s_q_count; i++) {
         if (memcmp(s_logo_q[(s_q_head + i) % LOGO_Q_LEN], icao, 4) == 0) {
             queued = true;
@@ -315,13 +333,14 @@ static void logo_fetch_want(const char *icao)
         memcpy(s_logo_q[(s_q_head + s_q_count) % LOGO_Q_LEN], icao, 4);
         s_q_count++;
     }
-    portEXIT_CRITICAL(&s_q_mux);
-    if (s_fetch_busy) {
-        return;
-    }
+    bool start = !s_fetch_busy;
     s_fetch_busy = true;
+    portEXIT_CRITICAL(&s_q_mux);
+    if (!start) return;
     if (xTaskCreate(logo_fetch_task, "logo_fetch", 6144, NULL, 3, NULL) != pdPASS) {
+        portENTER_CRITICAL(&s_q_mux);
         s_fetch_busy = false;
+        portEXIT_CRITICAL(&s_q_mux);
     }
 }
 
@@ -381,6 +400,12 @@ static const lv_img_dsc_t *rega_logo(void)
 
 const lv_img_dsc_t *logos_get(const char *airline_icao)
 {
+    return logos_get_versioned(airline_icao, NULL);
+}
+
+const lv_img_dsc_t *logos_get_versioned(const char *airline_icao, uint32_t *revision)
+{
+    if (revision) *revision = 0;
     if (airline_icao == NULL || strlen(airline_icao) != 3) {
         return NULL;
     }
@@ -392,6 +417,7 @@ const lv_img_dsc_t *logos_get(const char *airline_icao)
     for (int i = 0; i < LOGO_CACHE_SIZE; i++) {
         if (s_cache[i].used && strcmp(s_cache[i].icao, airline_icao) == 0) {
             s_cache[i].last_used = s_tick;
+            if (revision) *revision = s_cache[i].revision;
             return &s_cache[i].dsc;
         }
     }
@@ -508,5 +534,5 @@ static void cache_insert(const char *icao, uint8_t *bmp, unsigned w, unsigned h)
     e->dsc.header.h = h;
     e->dsc.data = e->data;
     e->dsc.data_size = size;
-    s_logo_gen++;
+    e->revision = ++s_logo_gen;
 }

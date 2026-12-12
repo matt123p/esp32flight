@@ -10,6 +10,11 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
+#include "esp_timer.h"
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+#include "esp_partition.h"
+#include <stdatomic.h>
+#endif
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -31,14 +36,66 @@ static const char *TAG = "tilemap";
  * mbedTLS into alloc failures. */
 static SemaphoreHandle_t s_render_mux;
 
+typedef struct {
+    tile_job_fn fn;
+    int64_t submitted_us;
+} tile_request_t;
 static QueueHandle_t s_job_q;
+static unsigned s_ram_hits, s_flash_hits, s_downloads;
+static const char *s_tile_root = "/assets/tiles";
+static const char *s_tile_partition = "assets";
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+static _Atomic(tile_job_fn) s_running;
+static atomic_bool s_superseded;
+#endif
+
+void tilemap_supersede(tile_job_fn job)
+{
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    if (atomic_load(&s_running) == job) atomic_store(&s_superseded, true);
+#endif
+}
+
+/* Called under the UI lock while snapshotting the latest viewport. A
+ * gesture during queueing or mounting is already part of that snapshot. */
+void tilemap_begin_view(void)
+{
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    atomic_store(&s_superseded, false);
+#endif
+}
+
+static bool obsolete(void)
+{
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    return atomic_load(&s_superseded);
+#else
+    return false;
+#endif
+}
+
+static void mount_tile_cache(void);
 
 static void tile_worker(void *arg)
 {
-    tile_job_fn job;
+    bool mounted = false;
+    tile_request_t req;
     for (;;) {
-        if (xQueueReceive(s_job_q, &job, portMAX_DELAY) == pdTRUE && job != NULL) {
+        if (xQueueReceive(s_job_q, &req, portMAX_DELAY) == pdTRUE && req.fn) {
+            tile_job_fn job = req.fn;
+            ESP_LOGD(TAG, "queue wait %d ms", (int)((esp_timer_get_time() - req.submitted_us) / 1000));
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+            atomic_store(&s_superseded, false);
+            atomic_store(&s_running, job);
+#endif
+            if (!mounted) {
+                mount_tile_cache();
+                mounted = true;
+            }
             job();
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+            atomic_store(&s_running, NULL);
+#endif
         }
     }
 }
@@ -48,13 +105,45 @@ bool tilemap_worker_submit(tile_job_fn job)
     if (s_job_q == NULL) {
         return false;
     }
-    return xQueueSend(s_job_q, &job, 0) == pdTRUE;
+    tile_request_t req = { job, esp_timer_get_time() };
+    return xQueueSend(s_job_q, &req, 0) == pdTRUE;
+}
+
+bool tilemap_submit_visible(tile_job_fn job)
+{
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    tile_request_t req = { job, esp_timer_get_time() };
+    return s_job_q && xQueueSendToFront(s_job_q, &req, 0) == pdTRUE;
+#else
+    return tilemap_worker_submit(job);
+#endif
+}
+
+static void mount_tile_cache(void)
+{
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    /* Application-only OTA leaves the original 16 MiB partition layout.
+     * Format only the dedicated, disposable tile partition if present. */
+    const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                                          ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "tiles");
+    if (part && part->address == 0x1000000 && part->size == 0x800000) {
+        const esp_vfs_spiffs_conf_t conf = {
+            .base_path = "/mapcache", .partition_label = "tiles",
+            .max_files = 3, .format_if_mount_failed = true,
+        };
+        if (esp_vfs_spiffs_register(&conf) == ESP_OK) {
+            s_tile_root = "/mapcache/tiles";
+            s_tile_partition = "tiles";
+        }
+    }
+    ESP_LOGI(TAG, "tile storage: %s", s_tile_partition);
+#endif
 }
 
 void tilemap_init(void)
 {
     s_render_mux = xSemaphoreCreateMutex();
-    s_job_q = xQueueCreate(8, sizeof(tile_job_fn));
+    s_job_q = xQueueCreate(8, sizeof(tile_request_t));
     if (s_job_q != NULL &&
         xTaskCreatePinnedToCore(tile_worker, "tile_worker", 10240,
                                 NULL, 3, NULL, 0) != pdPASS) {
@@ -213,7 +302,6 @@ static void tcache_put(uint32_t key, const uint8_t *data, uint32_t len)
  * free-space floor (the spotting logs and on-demand logos share the
  * partition) and wiped when the view center moves far away, so a
  * relocation cannot slowly fill the flash with stale areas. */
-#define FTILE_DIR        "/assets/tiles"
 #define FTILE_MIN_FREE   (700 * 1024)
 
 static bool s_ftile_dir_ok;
@@ -221,7 +309,7 @@ static bool s_ftile_disabled;
 
 static void ftile_path(char *out, size_t n, uint32_t key)
 {
-    snprintf(out, n, FTILE_DIR "/%08lx.png", (unsigned long)key);
+    snprintf(out, n, "%s/%08lx.png", s_tile_root, (unsigned long)key);
 }
 
 static uint8_t *ftile_get(uint32_t key, size_t *len)
@@ -259,16 +347,16 @@ static void ftile_put(uint32_t key, const uint8_t *data, size_t len)
     /* SPIFFS GC stalls CPU0 for seconds and fails writes once occupancy
      * climbs past ~75% on a crowded partition. Skip flash caching and rely
      * on the PSRAM cache when headroom is tight. */
-    if (esp_spiffs_info("assets", &total, &used) != ESP_OK ||
+    if (esp_spiffs_info(s_tile_partition, &total, &used) != ESP_OK ||
         total - used < FTILE_MIN_FREE + len ||
         used > (total * 3) / 4) {
-        ESP_LOGI(TAG, "flash tile cache paused (assets %u/%u KB used); using RAM cache",
+        ESP_LOGI(TAG, "flash tile cache paused (%u/%u KB used), using RAM cache",
                  (unsigned)(used / 1024), (unsigned)(total / 1024));
         s_ftile_disabled = true;
         return;
     }
     if (!s_ftile_dir_ok) {
-        mkdir(FTILE_DIR, 0775);
+        mkdir(s_tile_root, 0775);
         s_ftile_dir_ok = true;
     }
     char path[48];
@@ -306,17 +394,22 @@ static void ftile_unlink(uint32_t key)
 /* One-time wipe when the basemap source changes: devices hold the old
  * provider's tiles (including CARTO's watermarked ones, #31) on flash
  * and would serve them forever. The marker file names the source. */
-#define FTILE_SRC_MARKER  FTILE_DIR "/src2"
+static FILE *tile_marker(const char *name, const char *mode)
+{
+    char path[48];
+    snprintf(path, sizeof(path), "%s/%s", s_tile_root, name);
+    return fopen(path, mode);
+}
 
 static void ftile_wipe_all(void)
 {
     s_ftile_disabled = false;
-    DIR *d = opendir(FTILE_DIR);
+    DIR *d = opendir(s_tile_root);
     if (d != NULL) {
         struct dirent *e;
         char path[320];
         while ((e = readdir(d)) != NULL) {
-            snprintf(path, sizeof(path), FTILE_DIR "/%s", e->d_name);
+            snprintf(path, sizeof(path), "%s/%s", s_tile_root, e->d_name);
             unlink(path);
         }
         closedir(d);
@@ -346,7 +439,7 @@ static void ftile_check_source(void)
     checked = true;
     unsigned long old_sig = 0;
     uint32_t sig = tile_source_sig();
-    FILE *f = fopen(FTILE_SRC_MARKER, "rb");
+    FILE *f = tile_marker("src2", "rb");
     if (f != NULL) {
         int got = fscanf(f, "%lx", &old_sig);
         fclose(f);
@@ -356,8 +449,8 @@ static void ftile_check_source(void)
     }
     ftile_wipe_all();
     ESP_LOGI(TAG, "basemap source changed: flash tile cache wiped");
-    mkdir(FTILE_DIR, 0775);
-    f = fopen(FTILE_SRC_MARKER, "wb");
+    mkdir(s_tile_root, 0775);
+    f = tile_marker("src2", "wb");
     if (f != NULL) {
         fprintf(f, "%lx", (unsigned long)sig);
         fclose(f);
@@ -371,13 +464,13 @@ static void ftile_check_center(double lat, double lon)
     FILE *f;
     if (!checked) {
         checked = true;
-        f = fopen(FTILE_DIR "/center", "rb");
+        f = tile_marker("center", "rb");
         if (f != NULL) {
             if (fscanf(f, "%lf %lf", &clat, &clon) == 2 &&
                 geo_haversine_km(clat, clon, lat, lon) > 150.0) {
                 fclose(f);
                 ftile_wipe_all();
-                FILE *mf = fopen(FTILE_SRC_MARKER, "wb");
+                FILE *mf = tile_marker("src2", "wb");
                 if (mf != NULL) { fprintf(mf, "%lx", (unsigned long)tile_source_sig()); fclose(mf); }
                 ESP_LOGI(TAG, "flash tiles wiped (moved %d km)",
                          (int)geo_haversine_km(clat, clon, lat, lon));
@@ -386,10 +479,10 @@ static void ftile_check_center(double lat, double lon)
                 return;   /* same area: keep everything */
             }
         }
-        f = fopen(FTILE_DIR "/center", "wb");
+        f = tile_marker("center", "wb");
         if (f == NULL) {
-            mkdir(FTILE_DIR, 0775);
-            f = fopen(FTILE_DIR "/center", "wb");
+            mkdir(s_tile_root, 0775);
+            f = tile_marker("center", "wb");
         }
         if (f != NULL) {
             fprintf(f, "%.4f %.4f", lat, lon);
@@ -519,10 +612,12 @@ static bool blit_tile(esp_http_client_handle_t client, tile_sink_t *sink,
         fetch_buf = tcache_get(key, &clen);
         len = clen;
         from_cache = fetch_buf != NULL;
+        if (from_cache) s_ram_hits++;
         if (!from_cache) {
             /* persisted on the assets partition? renders offline forever */
             flash_buf = ftile_get(key, &len);
             if (flash_buf != NULL) {
+                s_flash_hits++;
                 tcache_put(key, flash_buf, len);
                 fetch_buf = flash_buf;
                 from_cache = true;
@@ -532,6 +627,7 @@ static bool blit_tile(esp_http_client_handle_t client, tile_sink_t *sink,
 
     if (!from_cache) {
         char url[192];
+        s_downloads++;
         tile_source_url(url, sizeof(url), z, tx, ty);
         sink->len = 0;
         sink->overflow = false;
@@ -839,11 +935,9 @@ static bool render_impl(uint16_t *dst, int dst_w, int dst_h,
 {
     if (layers & TM_LAYER_BASE) {
         ftile_check_source();
-    ftile_check_center((lat_min + lat_max) / 2.0, (lon_min + lon_max) / 2.0);
+        ftile_check_center((lat_min + lat_max) / 2.0, (lon_min + lon_max) / 2.0);
     }
-    /* Re-render of the same area into a live canvas: skip the background
-     * flood so the old frame morphs into the new one as tiles land,
-     * instead of flashing dark mid-retry. */
+    int64_t started = esp_timer_get_time();
     double nx0, ny0, nx1, ny1;
     merc_norm(lat_max, lon_min, &nx0, &ny0);   /* top-left */
     merc_norm(lat_min, lon_max, &nx1, &ny1);   /* bottom-right */
@@ -919,6 +1013,7 @@ static bool render_impl(uint16_t *dst, int dst_w, int dst_h,
     int ty1 = (int)floor((py0 + dst_h - 1) / TILE_PX);
     int tiles_max = 1 << z;
     int ok = 0, total = 0;
+    s_ram_hits = s_flash_hits = s_downloads = 0;
     bool offline = false;
     struct { int16_t tx, txw, ty; } failed[32];
     int failed_n = 0;
@@ -932,6 +1027,7 @@ static bool render_impl(uint16_t *dst, int dst_w, int dst_h,
             continue;
         }
         for (int tx = tx0; tx <= tx1; tx++) {
+            if (obsolete()) goto cancel;
             /* wrap around the antimeridian instead of skipping */
             int txw = ((tx % tiles_max) + tiles_max) % tiles_max;
             total++;
@@ -955,6 +1051,7 @@ static bool render_impl(uint16_t *dst, int dst_w, int dst_h,
     /* one retry pass: early requests occasionally fail while the TLS
      * connection warms up */
     for (int i = 0; i < failed_n; i++) {
+        if (obsolete()) goto cancel;
         if (blit_tile(client, &sink, dst, dst_w, dst_h, z, failed[i].txw, failed[i].ty,
                       (int)(failed[i].tx * TILE_PX - px0),
                       (int)(failed[i].ty * TILE_PX - py0))) {
@@ -972,6 +1069,7 @@ rain_pass:
                 }
                 for (int tx = tx0; tx <= tx1; tx++) {
                     int txw = ((tx % tiles_max) + tiles_max) % tiles_max;
+                    if (obsolete()) goto cancel;
                     blit_rain_tile(client, &sink, frame, dst, dst_w, dst_h, z, txw, ty,
                                    (int)(tx * TILE_PX - px0), (int)(ty * TILE_PX - py0));
                 }
@@ -981,8 +1079,9 @@ rain_pass:
 
     esp_http_client_cleanup(client);
 
-    ESP_LOGI(TAG, "z%d: %d/%d tiles (dst %dx%d, bbox %.3f..%.3f / %.3f..%.3f)",
-             z, ok, total, dst_w, dst_h, lat_min, lat_max, lon_min, lon_max);
+    ESP_LOGI(TAG, "z%d: %d/%d tiles, %dx%d in %d ms, RAM %u flash %u HTTP %u retries %d",
+             z, ok, total, dst_w, dst_h, (int)((esp_timer_get_time() - started) / 1000),
+             s_ram_hits, s_flash_hits, s_downloads, failed_n);
     if (ok == 0) {
         return false;
     }
@@ -993,6 +1092,10 @@ rain_pass:
     out_view->h = dst_h;
     out_view->missing = (layers & TM_LAYER_BASE) ? total - ok : 0;
     return true;
+
+cancel:
+    esp_http_client_cleanup(client);
+    return false;
 }
 
 bool tilemap_render(uint16_t *dst, int dst_w, int dst_h,

@@ -11,6 +11,9 @@ void airports_init(void);
  * database. Returns false if the airport is unknown. */
 bool airports_lookup(const char *icao, airport_t *ap);
 
+/* Cheap label lookup using only the in-memory index and online cache. */
+bool airports_lookup_tag(const char *icao, char iata[IATA_CODE_LEN]);
+
 /* Nearest airport (ICAO) to a point; false when the database is missing. */
 bool airports_nearest(double lat, double lon, char icao_out[5]);
 

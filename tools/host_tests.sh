@@ -96,4 +96,29 @@ sed -n '/^static int parse_hhmm/,/^}/p' main/ui_settings.c >> "$tmp/hhmm_tests.c
 cc -o "$tmp/hhmm_tests" "$tmp/hhmm_tests.c"
 "$tmp/hhmm_tests"
 
+# Real parser, merge logic and type index, deterministic network and clock.
+cat > "$tmp/compat.h" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+static inline size_t test_strlcpy(char *d, const char *s, size_t cap)
+{
+    size_t n = strlen(s);
+    if (cap) {
+        size_t copied = n < cap ? n : cap - 1;
+        memcpy(d, s, copied);
+        d[copied] = 0;
+    }
+    return n;
+}
+#define strlcpy test_strlcpy
+EOF
+sed 's|"/assets/types.tsv"|"assets/types.tsv"|' main/types.c > "$tmp/types.c"
+cc -I main -I apkflight/shim -I apkflight/vendor -include "$tmp/compat.h" \
+    -o "$tmp/flight_tests" tools/flight_tests.c main/flight_data.c main/geo_math.c \
+    "$tmp/types.c" apkflight/vendor/cJSON.c -lm
+"$tmp/flight_tests"
+
+cc -I main -I apkflight/shim -o "$tmp/http_tests" tools/http_tests.c
+"$tmp/http_tests"
+
 echo "host tests passed"

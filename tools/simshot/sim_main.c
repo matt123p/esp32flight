@@ -24,6 +24,7 @@
 #include "ui_map.h"
 #include "ui_settings.h"
 
+volatile bool g_app_background;
 int sim_shot_ppm(const char *path);
 void apk_paths_set_base(const char *dir);
 
@@ -31,7 +32,9 @@ static void pump(int ms)
 {
     for (int t = 0; t < ms; t += 5) {
         sim_tick_advance(5);
+        lvgl_port_lock(-1);
         lv_timer_handler();
+        lvgl_port_unlock();
     }
 }
 
@@ -127,6 +130,11 @@ int main(int argc, char **argv)
     lvgl_port_unlock();
 
     pump(3000);
+
+#ifdef SIMSHOT_MAP_TEST
+    extern void test_map_gestures(const aircraft_t *ac);
+    test_map_gestures(&list.ac[0]);
+#endif
 
     char path[256];
     for (const char *v = views; *v != '\0'; v++) {

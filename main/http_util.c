@@ -4,6 +4,7 @@
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "http";
 
@@ -82,15 +83,15 @@ static esp_err_t get_with_hdr_t(const char *url, char *buf, size_t buf_size, siz
     }
 
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "GET %s failed: %s", url, esp_err_to_name(err));
+        ESP_LOGW(TAG, "GET failed: %s", esp_err_to_name(err));
         return err;
     }
     if (status < 200 || status >= 300) {
-        ESP_LOGW(TAG, "GET %s -> HTTP %d: %.160s", url, status, buf);
+        ESP_LOGW(TAG, "GET -> HTTP %d", status);
         return ESP_ERR_HTTP_BASE + status;
     }
     if (sink.overflow) {
-        ESP_LOGW(TAG, "GET %s: response truncated at %u bytes", url, (unsigned)sink.len);
+        ESP_LOGW(TAG, "GET response truncated at %u bytes", (unsigned)sink.len);
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -114,7 +115,7 @@ esp_err_t http_get_stream(const char *url, const char *hdr_key, const char *hdr_
     }
     esp_err_t err = esp_http_client_open(client, 0);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "GET %s failed: %s", url, esp_err_to_name(err));
+        ESP_LOGW(TAG, "GET failed: %s", esp_err_to_name(err));
         esp_http_client_cleanup(client);
         return err;
     }
@@ -123,7 +124,7 @@ esp_err_t http_get_stream(const char *url, const char *hdr_key, const char *hdr_
     } else {
         int status = esp_http_client_get_status_code(client);
         if (status < 200 || status >= 300) {
-            ESP_LOGW(TAG, "GET %s -> HTTP %d", url, status);
+            ESP_LOGW(TAG, "GET -> HTTP %d", status);
             err = ESP_ERR_HTTP_BASE + status;
         }
     }
@@ -131,11 +132,11 @@ esp_err_t http_get_stream(const char *url, const char *hdr_key, const char *hdr_
     while (err == ESP_OK) {
         int n = esp_http_client_read(client, chunk, sizeof(chunk));
         if (n < 0) {
-            ESP_LOGW(TAG, "GET %s: read failed", url);
+            ESP_LOGW(TAG, "GET read failed");
             err = ESP_FAIL;
         } else if (n == 0) {
             if (!esp_http_client_is_complete_data_received(client)) {
-                ESP_LOGW(TAG, "GET %s: body cut short", url);
+                ESP_LOGW(TAG, "GET body cut short");
                 err = ESP_FAIL;
             }
             break;
@@ -180,11 +181,11 @@ esp_err_t http_post_to_buffer_t(const char *url, const char *body,
 
     buf[sink.len] = '\0';
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "POST %s failed: %s", url, esp_err_to_name(err));
+        ESP_LOGW(TAG, "POST failed: %s", esp_err_to_name(err));
         return err;
     }
     if (status < 200 || status >= 300) {
-        ESP_LOGW(TAG, "POST %s -> HTTP %d", url, status);
+        ESP_LOGW(TAG, "POST -> HTTP %d", status);
         return ESP_ERR_HTTP_BASE + status;
     }
     return ESP_OK;
@@ -247,6 +248,8 @@ esp_err_t http_get_keepalive_t(int slot, const char *url,
     }
     sink_t *sink = &s_ka_sink[slot];
     bool reused = s_ka_client[slot] != NULL;
+    int64_t started = esp_timer_get_time();
+    int budget_ms = timeout_ms;
 retry_fresh:
     sink->buf = buf;
     sink->cap = buf_size;
@@ -269,7 +272,12 @@ retry_fresh:
             return ESP_FAIL;
         }
     } else {
-        esp_http_client_set_url(s_ka_client[slot], url);
+        if (esp_http_client_set_url(s_ka_client[slot], url) != ESP_OK ||
+            esp_http_client_set_timeout_ms(s_ka_client[slot], timeout_ms) != ESP_OK) {
+            esp_http_client_cleanup(s_ka_client[slot]);
+            s_ka_client[slot] = NULL;
+            return ESP_FAIL;
+        }
     }
     if (s_ka_hdr_key[slot] != NULL) {
         if (s_ka_hdr_val[slot] != NULL) {
@@ -281,6 +289,8 @@ retry_fresh:
 
     esp_err_t err = esp_http_client_perform(s_ka_client[slot]);
     int status = err == ESP_OK ? esp_http_client_get_status_code(s_ka_client[slot]) : 0;
+    int elapsed = (int)((esp_timer_get_time() - started) / 1000);
+    ESP_LOGD(TAG, "slot %d: %u bytes, %d ms, status %d", slot, (unsigned)sink->len, elapsed, status);
 
     buf[sink->len] = '\0';
     if (out_len != NULL) {
@@ -293,14 +303,15 @@ retry_fresh:
         /* an HTTP-level answer (adsbdb says 404 for "no route" dozens of
          * times a session) is a healthy connection: keep it - tearing it
          * down made every enrichment miss cost a fresh TLS handshake */
-        ESP_LOGW(TAG, "GET(ka) %s -> HTTP %d", url, status);
+        ESP_LOGW(TAG, "GET(ka) slot %d -> HTTP %d", slot, status);
         return ESP_ERR_HTTP_BASE + status;
     }
     /* transport trouble: drop the cached connection, start clean next time */
     esp_http_client_cleanup(s_ka_client[slot]);
     s_ka_client[slot] = NULL;
     if (err != ESP_OK) {
-        if (reused) {
+        timeout_ms = budget_ms - elapsed;
+        if (reused && timeout_ms >= 250) {
             /* Servers close idle connections between our cycles; the first
              * request on a stale socket then fails. Without this retry the
              * caller falls over to another aggregator with different
@@ -309,14 +320,14 @@ retry_fresh:
             reused = false;
             goto retry_fresh;
         }
-        ESP_LOGW(TAG, "GET(ka) %s failed: %s", url, esp_err_to_name(err));
+        ESP_LOGW(TAG, "GET(ka) slot %d failed: %s", slot, esp_err_to_name(err));
         return err;
     }
     if (sink->overflow) {
-        ESP_LOGW(TAG, "GET(ka) %s: response truncated at %u bytes", url,
+        ESP_LOGW(TAG, "GET(ka) slot %d: response truncated at %u bytes", slot,
                  (unsigned)sink->len);
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGW(TAG, "GET(ka) %s -> HTTP %d", url, status);
+    ESP_LOGW(TAG, "GET(ka) slot %d -> HTTP %d", slot, status);
     return ESP_ERR_HTTP_BASE + status;
 }

@@ -36,6 +36,7 @@ typedef struct {
 } apt_idx_t;
 
 static apt_idx_t *s_idx;
+static char *s_records;  /* immutable TSV, optional on memory-rich panels */
 static int s_count;
 
 void airports_init(void)
@@ -45,6 +46,21 @@ void airports_init(void)
         ESP_LOGW(TAG, "airports.tsv missing; falling back to online lookups");
         return;
     }
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    rewind(f);
+    if (size > 0 && size < 2 * 1024 * 1024) {
+        s_records = heap_caps_malloc(size + 1, MALLOC_CAP_SPIRAM);
+        if (s_records && fread(s_records, 1, size, f) == (size_t)size) {
+            s_records[size] = 0;
+        } else {
+            free(s_records);
+            s_records = NULL;
+        }
+        rewind(f);
+    }
+#endif
     int cap = 9500;
     s_idx = heap_caps_malloc((size_t)cap * sizeof(apt_idx_t), MALLOC_CAP_SPIRAM);
     if (s_idx == NULL) {
@@ -53,7 +69,17 @@ void airports_init(void)
     }
     char line[256];
     uint32_t off = 0;
-    while (fgets(line, sizeof(line), f) != NULL && s_count < cap) {
+    while (s_count < cap) {
+        if (s_records) {
+            if (!s_records[off]) break;
+            size_t n = strcspn(s_records + off, "\n");
+            if (s_records[off + n]) n++;
+            if (n >= sizeof(line)) { off += n; continue; }
+            memcpy(line, s_records + off, n);
+            line[n] = 0;
+        } else if (!fgets(line, sizeof(line), f)) {
+            break;
+        }
         size_t ll = strlen(line);
         /* ICAO \t IATA \t CITY \t CC \t LAT \t LON \t NAME */
         const char *fields[7] = { line };
@@ -80,8 +106,8 @@ void airports_init(void)
         off += (uint32_t)ll;
     }
     fclose(f);
-    ESP_LOGI(TAG, "%d airports indexed (%u KB; records stay on flash)",
-             s_count, (unsigned)(s_count * sizeof(apt_idx_t) / 1024));
+    ESP_LOGI(TAG, "%d airports indexed (%u KB; records in %s)",
+             s_count, (unsigned)(s_count * sizeof(apt_idx_t) / 1024), s_records ? "RAM" : "flash");
 }
 
 bool airports_nearest(double lat, double lon, char icao_out[5])
@@ -144,19 +170,19 @@ static void sanitize_font_text(char *s)
     *w = '\0';
 }
 
-/* Read one line off flash and fill the airport record. */
 static bool load_record(const apt_idx_t *e, airport_t *ap)
 {
-    FILE *f = fopen("/assets/airports.tsv", "rb");
-    if (f == NULL) {
-        return false;
-    }
-    char line[256] = "";
-    bool got = fseek(f, (long)e->off, SEEK_SET) == 0 &&
-               fgets(line, sizeof(line), f) != NULL;
-    fclose(f);
-    if (!got) {
-        return false;
+    char buf[256];
+    const char *line;
+    if (s_records) {
+        line = s_records + e->off;
+    } else {
+        FILE *f = fopen("/assets/airports.tsv", "rb");
+        if (!f) return false;
+        bool got = fseek(f, (long)e->off, SEEK_SET) == 0 && fgets(buf, sizeof(buf), f);
+        fclose(f);
+        if (!got) return false;
+        line = buf;
     }
 
     const char *fields[7] = { line };
@@ -265,6 +291,23 @@ static void ocache_store(const airport_t *ap)
     }
     s_ocache[slot] = clean;
     portEXIT_CRITICAL(&s_ocache_mux);
+}
+
+bool airports_lookup_tag(const char *icao, char iata[IATA_CODE_LEN])
+{
+    iata[0] = 0;
+    if (!icao || strlen(icao) != 4) return false;
+    for (int i = 0; i < s_count; i++) {
+        if (memcmp(s_idx[i].icao, icao, 4) == 0 && s_idx[i].iata[0]) {
+            memcpy(iata, s_idx[i].iata, 3);
+            iata[3] = 0;
+            return true;
+        }
+    }
+    airport_t ap;
+    if (!ocache_lookup(icao, &ap) || !ap.iata[0]) return false;
+    strlcpy(iata, ap.iata, IATA_CODE_LEN);
+    return true;
 }
 
 bool airports_lookup(const char *icao, airport_t *ap)

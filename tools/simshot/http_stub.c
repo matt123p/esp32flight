@@ -99,3 +99,15 @@ esp_err_t esp_http_client_cleanup(esp_http_client_handle_t c)
     (void)c;
     return ESP_OK;
 }
+
+void http_keepalive_set_header(int slot, const char *key, const char *value)
+{
+    (void)slot; (void)key; (void)value;
+}
+
+esp_err_t http_get_stream(const char *url, const char *key, const char *value,
+                          http_chunk_cb_t cb, void *ctx, int timeout_ms)
+{
+    (void)url; (void)key; (void)value; (void)cb; (void)ctx; (void)timeout_ms;
+    return ESP_FAIL;
+}

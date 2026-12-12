@@ -245,6 +245,7 @@ static bool in_window_view(const settings_t *st, const aircraft_t *ac)
 static esp_err_t parse_point_response(const char *json, double lat, double lon,
                                        aircraft_list_t *out)
 {
+    int64_t started = esp_timer_get_time();
     cJSON *root = cJSON_Parse(json);
     if (root == NULL) {
         return ESP_ERR_INVALID_RESPONSE;
@@ -313,6 +314,8 @@ static esp_err_t parse_point_response(const char *json, double lat, double lon,
     }
     qsort(out->ac, out->count, sizeof(aircraft_t), cmp_by_dist);
     out->fetched_at_ms = esp_timer_get_time() / 1000;
+    ESP_LOGD(TAG, "parse %d records in %d ms", total,
+             (int)((esp_timer_get_time() - started) / 1000));
     return ESP_OK;
 }
 
@@ -403,78 +406,75 @@ static bool source_due(int i, int64_t now_ms)
     return true;
 }
 
-/* Internet aggregators, in preference order, with the union pass. */
-static esp_err_t fetch_internet(double lat, double lon, int radius_nm,
-                                aircraft_list_t *out, char *buf)
+/* adsb.fi: v3 is the current endpoint (v2 lat/lon is deprecated and
+ * answers with the old "aircraft" key); it caps the radius at 250 nm,
+ * the same as our settings. Personal, non-commercial use, 1 req/s.
+ * airplanes.live stays last and needs a key (see source_due). */
+static const char *src_fmt[N_SOURCES] = {
+    "https://api.adsb.lol/v2/point/%.4f/%.4f/%d",
+    "https://opendata.adsb.fi/api/v3/lat/%.4f/lon/%.4f/dist/%d",
+    "https://api.airplanes.live/v2/point/%.4f/%.4f/%d",
+};
+
+/* LAN and internet primaries have the same optional-source budget. Each
+ * provider owns one connection, and is visited at most once in this pass. */
+static void merge_sources(double lat, double lon, int radius_nm, aircraft_list_t *out,
+                          char *buf, int first, flight_preview_fn preview)
 {
-    /* adsb.fi: v3 is the current endpoint (v2 lat/lon is deprecated and
-     * answers with the old "aircraft" key); it caps the radius at 250 nm,
-     * the same as our settings. Personal, non-commercial use, 1 req/s.
-     * airplanes.live stays last and needs a key (see source_due). */
-    static const char *src_fmt[N_SOURCES] = {
-        "https://api.adsb.lol/v2/point/%.4f/%.4f/%d",
-        "https://opendata.adsb.fi/api/v3/lat/%.4f/lon/%.4f/dist/%d",
-        "https://api.airplanes.live/v2/point/%.4f/%.4f/%d",
-    };
-    /* The very first fetch skips the union request: it costs a full TLS
-     * handshake and the boot screen is waiting. MLAT-only targets join
-     * one cycle later and stay (the union runs every cycle after). */
-    static bool s_first_fetch = true;
-    int64_t now_ms = esp_timer_get_time() / 1000;
-    esp_err_t err = ESP_FAIL;
-    for (int i = 0; i < N_SOURCES; i++) {
-        if (!source_due(i, now_ms)) {
-            continue;
+    if (out->count >= MAX_AIRCRAFT || first >= N_SOURCES) return;
+    aircraft_list_t *extra = heap_caps_malloc(sizeof(*extra), MALLOC_CAP_SPIRAM);
+    if (!extra) return;
+    int64_t start = esp_timer_get_time() / 1000;
+    for (int j = first; j < N_SOURCES && out->count < MAX_AIRCRAFT; j++) {
+        int64_t now = esp_timer_get_time() / 1000;
+        int left = 5000 - (int)(now - start);
+        if (left < 250) break;
+        if (!source_due(j, now)) continue;
+        if (preview && out->count) {
+            preview(out);
+            preview = NULL;
         }
         char url[128];
+        snprintf(url, sizeof(url), src_fmt[j], lat, lon, radius_nm);
+        esp_err_t err = http_get_keepalive_t(j, url, buf, FETCH_BUF_SIZE, NULL,
+                                             left < 4000 ? left : 4000);
+        park_if_refused(j, err, now);
+        if (err != ESP_OK || parse_point_response(buf, lat, lon, extra) != ESP_OK) continue;
+        localize_and_filter(extra, lat, lon, radius_nm);
+        int added = union_into(out, extra);
+        if (added) ESP_LOGI(TAG, "merged %d extra aircraft from source %d", added, j);
+    }
+    free(extra);
+    qsort(out->ac, out->count, sizeof(aircraft_t), cmp_by_dist);
+}
+
+static esp_err_t fetch_internet(double lat, double lon, int radius_nm,
+                                aircraft_list_t *out, char *buf, flight_preview_fn preview)
+{
+    static bool first_success = true;
+    bool oversized = false;
+    esp_err_t err = ESP_FAIL;
+    for (int i = 0; i < N_SOURCES; i++) {
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        if (!source_due(i, now_ms)) continue;
+        char url[128];
         snprintf(url, sizeof(url), src_fmt[i], lat, lon, radius_nm);
-        /* keep-alive slot per aggregator: steady state re-uses one TLS
-         * connection per host instead of a fresh handshake every cycle */
         err = http_get_keepalive(i, url, buf, FETCH_BUF_SIZE, NULL);
         park_if_refused(i, err, now_ms);
+        if (err == ESP_OK) err = parse_point_response(buf, lat, lon, out);
         if (err == ESP_OK) {
-            err = parse_point_response(buf, lat, lon, out);
-        }
-        if (err == ESP_OK) {
-            /* Union with every other aggregator: each network runs its
-             * own MLAT feeders, so a target one cannot multilaterate is
-             * often present elsewhere. */
-            if (!s_first_fetch) {
-                aircraft_list_t *extra = heap_caps_malloc(sizeof(*extra), MALLOC_CAP_SPIRAM);
-                /* The union is a bonus: a dead or slow extra source must not
-                 * stall the whole cycle. 5 s for the pass, 4 s per request. */
-                int64_t union_start_ms = esp_timer_get_time() / 1000;
-                for (int j = 0; extra != NULL && j < N_SOURCES; j++) {
-                    if (j == i || !source_due(j, now_ms)) {
-                        continue;
-                    }
-                    if (esp_timer_get_time() / 1000 - union_start_ms > 5000) {
-                        ESP_LOGW(TAG, "union pass over its 5 s budget, skipping the rest");
-                        break;
-                    }
-                    char url2[128];
-                    snprintf(url2, sizeof(url2), src_fmt[j], lat, lon, radius_nm);
-                    esp_err_t jerr = http_get_keepalive_t(j, url2, buf, FETCH_BUF_SIZE, NULL, 4000);
-                    park_if_refused(j, jerr, now_ms);
-                    if (jerr != ESP_OK || parse_point_response(buf, lat, lon, extra) != ESP_OK) {
-                        continue;
-                    }
-                    int added = union_into(out, extra);
-                    if (added > 0) {
-                        ESP_LOGI(TAG, "merged %d extra aircraft from source %d", added, j);
-                    }
-                }
-                free(extra);
-            }
-            if (i > 0) {
-                ESP_LOGI(TAG, "using fallback source %d", i);
-            }
-            s_first_fetch = false;
+            localize_and_filter(out, lat, lon, radius_nm);
+            /* Don't hold up the first screen for another TLS handshake.
+             * Earlier providers already failed or are parked. */
+            if (!first_success) merge_sources(lat, lon, radius_nm, out, buf, i + 1, preview);
+            first_success = false;
+            if (i > 0) ESP_LOGI(TAG, "using fallback source %d", i);
             return ESP_OK;
         }
+        if (err == ESP_ERR_NO_MEM || err == ESP_ERR_INVALID_RESPONSE) oversized = true;
         ESP_LOGW(TAG, "source %d failed (%s)", i, esp_err_to_name(err));
     }
-    return err;
+    return oversized ? ESP_ERR_INVALID_RESPONSE : err;
 }
 
 /* LAN receiver URL with a bare host name ("http://adsbpi:8080/...") that
@@ -522,7 +522,8 @@ static esp_err_t fetch_local(const char *local, double lat, double lon,
     return lerr;
 }
 
-esp_err_t flight_fetch_nearby(double lat, double lon, int radius_nm, aircraft_list_t *out)
+esp_err_t flight_fetch_nearby(double lat, double lon, int radius_nm, aircraft_list_t *out,
+                              flight_preview_fn preview)
 {
     /* Persistent singleton: allocated on the first (early) fetch and kept.
      * Allocating 256 KB per cycle used to fail outright once the big tile
@@ -544,32 +545,15 @@ esp_err_t flight_fetch_nearby(double lat, double lon, int radius_nm, aircraft_li
     if (cfg->local_adsb[0] != '\0' && cfg->local_adsb_use) {
         esp_err_t lerr = fetch_local(cfg->local_adsb, lat, lon, out, buf);
         if (lerr == ESP_OK) {
-            if (cfg->local_merge) {
-                aircraft_list_t *net = heap_caps_malloc(sizeof(*net), MALLOC_CAP_SPIRAM);
-                if (net != NULL && fetch_internet(lat, lon, radius_nm, net, buf) == ESP_OK) {
-                    int added = union_into(out, net);
-                    if (added > 0) {
-                        ESP_LOGI(TAG, "local + internet: %d aircraft from the internet", added);
-                    }
-                }
-                free(net);
-            }
             localize_and_filter(out, lat, lon, radius_nm);
-            qsort(out->ac, out->count, sizeof(aircraft_t), cmp_by_dist);
-            out->fetched_at_ms = esp_timer_get_time() / 1000;
+            if (cfg->local_merge) merge_sources(lat, lon, radius_nm, out, buf, 0, preview);
             return ESP_OK;
         }
         ESP_LOGW(TAG, "local receiver failed (%s), falling back to internet",
                  esp_err_to_name(lerr));
     }
 
-    esp_err_t err = fetch_internet(lat, lon, radius_nm, out, buf);
-    if (err == ESP_OK) {
-        localize_and_filter(out, lat, lon, radius_nm);
-        qsort(out->ac, out->count, sizeof(aircraft_t), cmp_by_dist);
-        out->fetched_at_ms = esp_timer_get_time() / 1000;
-    }
-    return err;
+    return fetch_internet(lat, lon, radius_nm, out, buf, preview);
 }
 
 static bool track_from_json(const char *json, double lat, double lon, aircraft_t *out)

@@ -13,6 +13,9 @@ typedef enum {
 #define FCLS_ALL_MASK ((1u << FCLS_COUNT) - 1u)
 
 #include <stdbool.h>
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 
 #define MAX_AIRCRAFT      80
 #define CALLSIGN_LEN      9    /* 8 chars + NUL */
@@ -45,6 +48,10 @@ typedef struct {
     float  dir_deg;                     /* bearing from query point ("dir") */
     char   category[4];                 /* ADS-B emitter category, e.g. "A3" */
     char   squawk[5];
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    char   approach[AIRPORT_CODE_LEN];
+    int    approach_eta;
+#endif
     bool   military;                    /* airplanes.live dbFlags bit 0 */
 } aircraft_t;
 

@@ -1,3 +1,4 @@
+#include "metadata_lock.h"
 #include "faflight.h"
 
 #include <stdint.h>
@@ -139,7 +140,10 @@ const char *faflight_fetch(const char *callsign)
         return NULL;
     }
     if (s_cache == NULL) {
-        s_cache = heap_caps_calloc(FA_CACHE_SIZE, sizeof(fa_entry_t), MALLOC_CAP_SPIRAM);
+        fa_entry_t *table = heap_caps_calloc(FA_CACHE_SIZE, sizeof(fa_entry_t), MALLOC_CAP_SPIRAM);
+        metadata_lock();
+        s_cache = table;
+        metadata_unlock();
         if (s_cache == NULL) {
             return NULL;
         }
@@ -156,8 +160,8 @@ const char *faflight_fetch(const char *callsign)
     settings_save_fa_usage();
     s_last_call_us = esp_timer_get_time();
 
-    fa_entry_t *slot = &s_cache[s_next];
-    s_next = (s_next + 1) % FA_CACHE_SIZE;
+    fa_entry_t result;
+    fa_entry_t *slot = &result;
     memset(slot, 0, sizeof(*slot));
     strlcpy(slot->callsign, callsign, sizeof(slot->callsign));
     slot->used = true;
@@ -207,5 +211,11 @@ const char *faflight_fetch(const char *callsign)
     free(buf);
     ESP_LOGI(TAG, "%s -> \"%s\" (%u/%d this month)", callsign, slot->iata,
              cfg->fa_used, month_limit());
-    return slot->used ? slot->iata : NULL;
+    if (!slot->used) return NULL;
+    metadata_lock();
+    slot = &s_cache[s_next];
+    s_next = (s_next + 1) % FA_CACHE_SIZE;
+    *slot = result;
+    metadata_unlock();
+    return slot->iata;
 }

@@ -637,7 +637,7 @@ void ui_settings_show_tab(int idx)
  * of them could not be typed on the device (Discord report). Same page
  * with the four added; every printable ASCII character is reachable. */
 #define KB_KEY(w) (LV_BTNMATRIX_CTRL_POPOVER | (w))
-static const char *const k_kb_spec[] = {
+static const char *k_kb_spec[] = {
     "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", LV_SYMBOL_BACKSPACE, "\n",
     "abc", "+", "&", "/", "*", "=", "%", "!", "?", "#", "<", ">", "^", "~", "\n",
     "\\", "@", "$", "(", ")", "{", "}", "[", "]", ";", "\"", "'", "`", "|", "\n",

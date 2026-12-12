@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include "tilemap.h"
 
+void runways_init(void);
+
 /* Draw runway strips of scheduled-service airports into an RGB565 map
  * buffer rendered with the given view. Cheap enough to call after every
  * tilemap_render; does nothing when the runway database is absent. */

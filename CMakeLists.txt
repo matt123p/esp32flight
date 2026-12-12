@@ -38,6 +38,11 @@ elseif(DEFINED SDKCONFIG_DEFAULTS AND SDKCONFIG_DEFAULTS MATCHES "sunton43")
     set(PROJECT_VER "${PROJECT_VER}-sunton43")
 endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+# The ESPHome IDF distribution can omit this environment variable. Wi-Fi
+# Remote uses it to include the IDF-specific C6 selection in Kconfig.
+if(PROJECT_VER MATCHES "-p4-86$" AND NOT DEFINED ENV{ESP_IDF_VERSION})
+    set(ENV{ESP_IDF_VERSION} "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}")
+endif()
 add_compile_options("-Wno-attributes")
 # LVGL object allocations go to PSRAM (internal RAM is reserved for task
 # stacks and Wi-Fi buffers); falls back to internal when PSRAM is full.

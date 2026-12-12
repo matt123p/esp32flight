@@ -85,7 +85,17 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE LV_LVGL_H_INCLUDE_SIMPLE=1)
 idf_component_get_property(lvgl_lib lvgl__lvgl COMPONENT_LIB)
 target_compile_options(${lvgl_lib} PRIVATE -Wno-format)
 
-if(CONFIG_ESPTOOLPY_FLASHSIZE_8MB)
+if(CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86 AND CANFLIGHT_ASSETS_IMAGE)
+    # Keep the complete asset bundle when building from a source-only checkout.
+    get_filename_component(bundle "${CANFLIGHT_ASSETS_IMAGE}" ABSOLUTE BASE_DIR "${PROJECT_DIR}")
+    file(SIZE "${bundle}" bundle_size)
+    partition_table_get_partition_info(asset_size "--partition-name assets" "size")
+    if(NOT bundle_size EQUAL asset_size)
+        message(FATAL_ERROR "Asset image must exactly match the assets partition")
+    endif()
+    configure_file("${bundle}" "${CMAKE_BINARY_DIR}/assets.bin" COPYONLY)
+    esptool_py_flash_to_partition(flash "assets" "${CMAKE_BINARY_DIR}/assets.bin")
+elseif(CONFIG_ESPTOOLPY_FLASHSIZE_8MB)
     # curated asset set built by tools/make_assets_8mb.sh
     spiffs_create_partition_image(assets ../assets-8mb FLASH_IN_PROJECT)
 elseif(CONFIG_ESPTOOLPY_FLASHSIZE_4MB)

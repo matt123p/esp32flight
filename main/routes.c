@@ -1,3 +1,4 @@
+#include "metadata_lock.h"
 #include "routes.h"
 #include "esp_heap_caps.h"
 
@@ -38,14 +39,13 @@ static bool cache_ready(void)
 
 const route_info_t *routes_get_cached(const char *callsign)
 {
-    if (callsign == NULL || callsign[0] == '\0' || !cache_ready()) {
+    if (callsign == NULL || callsign[0] == '\0' || !s_cache) {
         return NULL;
     }
     for (int i = 0; i < s_used; i++) {
         if (strcmp(s_cache[i].callsign, callsign) == 0) {
             if (!s_cache[i].valid &&
                 esp_timer_get_time() / 1000 - s_cache[i].fetched_ms > NEGATIVE_TTL_MS) {
-                s_cache[i].callsign[0] = '\0';   /* expired: allow a re-fetch */
                 return NULL;
             }
             return &s_cache[i];
@@ -60,12 +60,16 @@ static route_info_t *cache_slot(const char *callsign)
         return NULL;
     }
     route_info_t *slot = NULL;
-    /* holes left by expired negative entries first: they used to linger
-     * until round-robin wrapped, evicting valid routes early */
+    int64_t now = esp_timer_get_time() / 1000;
+    /* Prefer a matching expired entry to avoid duplicate keys. */
     for (int i = 0; i < s_used; i++) {
-        if (s_cache[i].callsign[0] == '\0') {
+        if (!strcmp(s_cache[i].callsign, callsign)) {
             slot = &s_cache[i];
             break;
+        }
+        if (!slot && (!s_cache[i].callsign[0] ||
+            (!s_cache[i].valid && now - s_cache[i].fetched_ms > NEGATIVE_TTL_MS))) {
+            slot = &s_cache[i];
         }
     }
     if (slot == NULL && s_used < ROUTE_CACHE_SIZE) {
@@ -443,11 +447,10 @@ const route_info_t *routes_fetch(const char *callsign,
         return NULL;
     }
 
-    route_info_t *slot = cache_slot(callsign);   /* negative by default */
-    if (slot == NULL) {
-        free(buf);
-        return NULL;
-    }
+    route_info_t result = {0};
+    route_info_t *slot = &result;
+    strlcpy(slot->callsign, callsign, sizeof(slot->callsign));
+    slot->fetched_ms = esp_timer_get_time() / 1000;
 
     /* adsb.lol routeset first: we hand it the aircraft position and it
      * validates the route server-side, so it survives the stale shuttle
@@ -545,6 +548,10 @@ const route_info_t *routes_fetch(const char *callsign,
         ESP_LOGI(TAG, "%s: %s -> %s (%s)", callsign,
                  slot->origin.icao, slot->destination.icao, slot->airline_name);
     }
+    metadata_lock();
+    slot = cache_slot(callsign);
+    if (slot) *slot = result;
+    metadata_unlock();
     return slot;
 }
 
@@ -552,7 +559,7 @@ void routes_revalidate(const char *callsign,
                        double ac_lat, double ac_lon, bool has_pos,
                        float track_deg, float gs_kts, int vrate_fpm)
 {
-    if (callsign == NULL || callsign[0] == '\0' || !has_pos || !cache_ready()) {
+    if (callsign == NULL || callsign[0] == '\0' || !has_pos || !s_cache) {
         return;
     }
     for (int i = 0; i < s_used; i++) {
@@ -571,7 +578,9 @@ void routes_revalidate(const char *callsign,
                                track_deg, gs_kts, vrate_fpm) == GEO_FIT_NO) {
             ESP_LOGW(TAG, "%s: cached route %s->%s refuted by position, refetching",
                      callsign, s_cache[i].origin.icao, s_cache[i].destination.icao);
-            s_cache[i].callsign[0] = '\0';   /* hole: the next cycle refetches */
+            metadata_lock();
+            s_cache[i].callsign[0] = '\0';
+            metadata_unlock();
         }
         return;
     }
@@ -579,7 +588,7 @@ void routes_revalidate(const char *callsign,
 
 void routes_inject(const char *callsign, const char *orig_icao, const char *dest_icao)
 {
-    if (callsign == NULL || callsign[0] == '\0' || !cache_ready() ||
+    if (callsign == NULL || callsign[0] == '\0' ||
         orig_icao == NULL || dest_icao == NULL ||
         strlen(orig_icao) != 4 || strlen(dest_icao) != 4 ||
         strcmp(orig_icao, dest_icao) == 0) {
@@ -595,12 +604,10 @@ void routes_inject(const char *callsign, const char *orig_icao, const char *dest
     if (slot != NULL && slot->valid) {
         return;     /* an already validated route wins */
     }
-    if (slot == NULL) {
-        slot = cache_slot(callsign);
-        if (slot == NULL) {
-            return;
-        }
-    }
+    route_info_t *existing = slot;
+    route_info_t result = {0};
+    slot = &result;
+    strlcpy(slot->callsign, callsign, sizeof(slot->callsign));
     char *buf = malloc(4096);
     if (buf == NULL) {
         return;
@@ -619,6 +626,10 @@ void routes_inject(const char *callsign, const char *orig_icao, const char *dest
                                                    slot->destination.lat,
                                                    slot->destination.lon,
                                                    &slot->destination.tz_offset_s);
+        metadata_lock();
+        if (!existing) existing = cache_slot(callsign);
+        if (existing) *existing = result;
+        metadata_unlock();
         ESP_LOGI(TAG, "%s: %s -> %s (injected)", callsign, orig_icao, dest_icao);
     }
 }

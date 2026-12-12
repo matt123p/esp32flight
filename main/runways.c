@@ -18,7 +18,7 @@ typedef struct {
 static runway_t *s_rw;
 static int s_count = -1;    /* -1 = not loaded yet */
 
-static void load(void)
+void runways_init(void)
 {
     s_count = 0;
     FILE *f = fopen("/assets/runways.tsv", "r");
@@ -83,7 +83,7 @@ static void draw_line(uint16_t *fb, int w, int h, int x0, int y0, int x1, int y1
 void runways_draw(uint16_t *fb, int w, int h, const tile_view_t *view)
 {
     if (s_count < 0) {
-        load();
+        runways_init();
     }
     /* Projecting all 4000+ runways cost enough on every radar and
      * screensaver render to show up in task-watchdog backtraces (#35).
@@ -130,13 +130,20 @@ bool runways_approach(double lat, double lon, float track_deg, int alt_ft,
         return false;
     }
     if (s_count < 0) {
-        load();
+        runways_init();
     }
+    /* Even the initial 35 km search fits inside this latitude band.
+     * Bound longitude using the most poleward latitude reachable. */
+    double cos_edge = cos((fabs(lat) + 0.32) * M_PI / 180.0);
+    double max_lon = cos_edge > 0.002 ? 0.32 / cos_edge : 180.0;
     double best_km = 35.0;
     int best = -1;
     for (int i = 0; i < s_count; i++) {
         double mlat = (s_rw[i].le_lat + s_rw[i].he_lat) / 2.0;
         double mlon = (s_rw[i].le_lon + s_rw[i].he_lon) / 2.0;
+        if (fabs(mlat - lat) > 0.32) continue;
+        double dl = fabs(mlon - lon);
+        if (dl > max_lon && 360.0 - dl > max_lon) continue;
         double d = geo_haversine_km(lat, lon, mlat, mlon);
         if (d >= best_km) {
             continue;
@@ -166,7 +173,7 @@ int runways_list_in_bbox(double lat_s, double lat_n, double lon_w, double lon_e,
                          runway_apt_t *out, int max)
 {
     if (s_count < 0) {
-        load();
+        runways_init();
     }
     if (s_rw == NULL || out == NULL || max <= 0) {
         return 0;
@@ -220,7 +227,7 @@ int runways_format_summary(const char *icao, char *out, size_t n)
         return 0;
     }
     if (s_count < 0) {
-        load();
+        runways_init();
     }
     struct {
         int d1, d2, len_m;

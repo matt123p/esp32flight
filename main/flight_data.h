@@ -3,9 +3,11 @@
 #include "esp_err.h"
 #include "flight_model.h"
 
-/* Fetch aircraft within radius_nm of lat/lon. Tries airplanes.live first,
- * falls back to adsb.lol (same JSON schema). Result sorted by distance. */
-esp_err_t flight_fetch_nearby(double lat, double lon, int radius_nm, aircraft_list_t *out);
+/* Called once before slow optional requests, with a borrowed, sorted list.
+ * Pass NULL for a single final result. */
+typedef void (*flight_preview_fn)(const aircraft_list_t *primary);
+esp_err_t flight_fetch_nearby(double lat, double lon, int radius_nm, aircraft_list_t *out,
+                              flight_preview_fn preview);
 
 /* Track mode: find one flight anywhere in the world by callsign,
  * registration or ICAO hex (adsb.lol, adsb.fi fallback). Distance and

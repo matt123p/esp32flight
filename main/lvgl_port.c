@@ -17,6 +17,12 @@
 #include "esp_log.h"
 #include "lvgl.h"
 #include "lvgl_port.h"
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+#include "ui.h"
+static unsigned s_lock_depth;
+static int64_t s_lock_start;
+static uint32_t s_lock_max_ms, s_touch_max_ms;
+#endif
 
 static const char *TAG = "lv_port";                      // Tag for logging
 static SemaphoreHandle_t lvgl_mux;                       // LVGL mutex for synchronization
@@ -353,6 +359,51 @@ void flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color
 
 #else
 
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+/* LVGL 8 draws into the alternate partial buffer before calling wait_cb
+ * for the previous transfer. Only the LVGL task changes flushing state. */
+static uint32_t s_strips, s_wait_us;
+static void wait_for_dma(lv_disp_drv_t *drv)
+{
+    int64_t start = esp_timer_get_time();
+    tab5_lcd_wait_trans_done();
+    s_wait_us += (uint32_t)(esp_timer_get_time() - start);
+    ++s_strips;
+    lv_disp_flush_ready(drv);
+}
+
+static void monitor_refresh(lv_disp_drv_t *drv, uint32_t ms, uint32_t pixels)
+{
+    /* Fixed samples, no allocations or serial output per frame. */
+    static uint32_t times[100], frames, full, total_px;
+    static const char *view;
+    const char *current = ui_perf_view();
+    if (view != current) {
+        view = current;
+        frames = full = total_px = 0;
+        s_lock_max_ms = s_touch_max_ms = s_strips = s_wait_us = 0;
+    }
+    unsigned i = frames;
+    while (i && times[i - 1] > ms) {
+        times[i] = times[i - 1];
+        --i;
+    }
+    times[i] = ms;
+    total_px += pixels;
+    if (pixels >= drv->hor_res * drv->ver_res) full++;
+    if (++frames == 100) {
+        ESP_LOGI(TAG, "%s 100 redraws: p50/p95/max %u/%u/%u ms, avg %u px, %u full, "
+                 "%u strips, DMA wait %u us/strip, max touch gap %u ms, lock %u ms",
+                 view, (unsigned)times[49], (unsigned)times[94], (unsigned)times[99],
+                 (unsigned)(total_px / frames), (unsigned)full, (unsigned)s_strips,
+                 (unsigned)(s_strips ? s_wait_us / s_strips : 0),
+                 (unsigned)s_touch_max_ms, (unsigned)s_lock_max_ms);
+        frames = full = total_px = 0;
+        s_lock_max_ms = s_touch_max_ms = s_strips = s_wait_us = 0;
+    }
+}
+#endif
+
 void flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
 {
     esp_lcd_panel_handle_t panel_handle = (esp_lcd_panel_handle_t) drv->user_data; // Get the panel handle from driver user data
@@ -368,7 +419,13 @@ void flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color
     esp_err_t err = esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1,
                                                offsetx2 + 1, offsety2 + 1, color_map);
     if (err == ESP_OK) {
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+        /* Drain the final strip before measuring the completed refresh. */
+        if (!drv->draw_buf->buf2 || lv_disp_flush_is_last(drv)) wait_for_dma(drv);
+        return;
+#else
         tab5_lcd_wait_trans_done();
+#endif
     } else {
         ESP_LOGE(TAG, "DSI draw failed: %s", esp_err_to_name(err));
     }
@@ -414,7 +471,12 @@ static lv_disp_t *display_init(esp_lcd_panel_handle_t panel_handle)
     buffer_size = LVGL_PORT_H_RES * LVGL_PORT_BUFFER_HEIGHT; // Calculate buffer size
     buf1 = heap_caps_malloc(buffer_size * sizeof(lv_color_t), LVGL_PORT_BUFFER_MALLOC_CAPS); // Allocate memory
     assert(buf1); // Ensure allocation succeeded
-    ESP_LOGI(TAG, "LVGL buffer size: %dKB", buffer_size * sizeof(lv_color_t) / 1024); // Log buffer size
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    buf2 = heap_caps_malloc(buffer_size * sizeof(lv_color_t), LVGL_PORT_BUFFER_MALLOC_CAPS);
+    if (!buf2) ESP_LOGW(TAG, "No second LVGL buffer, using synchronous transfers");
+#endif
+    ESP_LOGI(TAG, "LVGL buffers: %d x %u KiB", buf2 ? 2 : 1,
+             (unsigned)(buffer_size * sizeof(lv_color_t) / 1024));
 #endif /* LVGL_PORT_AVOID_TEAR_ENABLE */
 
     // Initialize LVGL draw buffers
@@ -444,6 +506,10 @@ static lv_disp_t *display_init(esp_lcd_panel_handle_t panel_handle)
     disp_drv.hor_res = LVGL_PORT_H_RES; // Set horizontal resolution
     disp_drv.ver_res = LVGL_PORT_V_RES; // Set vertical resolution
 #endif
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    if (buf2) disp_drv.wait_cb = wait_for_dma;
+    disp_drv.monitor_cb = monitor_refresh;
+#endif
     disp_drv.flush_cb = flush_callback; // Set the flush callback
     disp_drv.draw_buf = &disp_buf; // Set the draw buffer
     disp_drv.user_data = panel_handle; // Set user data to panel handle
@@ -464,11 +530,24 @@ static void touchpad_read(lv_indev_drv_t *indev_drv, lv_indev_data_t *data)
     uint16_t touchpad_y; // Variable for Y coordinate
     uint8_t touchpad_cnt = 0; // Variable for touch count
 
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    static int64_t previous;
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (previous && now_ms - previous > s_touch_max_ms) s_touch_max_ms = now_ms - previous;
+    previous = now_ms;
+#endif
     /* Read data from touch controller into memory */
     esp_lcd_touch_read_data(tp); // Read data from touch controller
 
     /* Read data from touch controller */
-    bool touchpad_pressed = esp_lcd_touch_get_coordinates(tp, &touchpad_x, &touchpad_y, NULL, &touchpad_cnt, 1); // Get touch coordinates
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    esp_lcd_touch_point_data_t point = {0};
+    bool touchpad_pressed = esp_lcd_touch_get_data(tp, &point, &touchpad_cnt, 1) == ESP_OK;
+    touchpad_x = point.x;
+    touchpad_y = point.y;
+#else
+    bool touchpad_pressed = esp_lcd_touch_get_coordinates(tp, &touchpad_x, &touchpad_y, NULL, &touchpad_cnt, 1);
+#endif
     if (touchpad_pressed && touchpad_cnt > 0) {
         data->point.x = touchpad_x; // Set the X coordinate
         data->point.y = touchpad_y; // Set the Y coordinate
@@ -590,12 +669,22 @@ bool lvgl_port_lock(int timeout_ms)
     assert(lvgl_mux && "lvgl_port_init must be called first"); // Ensure the mutex is initialized
 
     const TickType_t timeout_ticks = (timeout_ms < 0) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms); // Convert timeout to ticks
-    return xSemaphoreTakeRecursive(lvgl_mux, timeout_ticks) == pdTRUE; // Try to take the mutex
+    if (xSemaphoreTakeRecursive(lvgl_mux, timeout_ticks) != pdTRUE) return false;
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    if (!s_lock_depth++) s_lock_start = esp_timer_get_time();
+#endif
+    return true;
 }
 
 void lvgl_port_unlock(void)
 {
     assert(lvgl_mux && "lvgl_port_init must be called first"); // Ensure the mutex is initialized
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+    if (!--s_lock_depth) {
+        uint32_t ms = (uint32_t)((esp_timer_get_time() - s_lock_start) / 1000);
+        if (ms > s_lock_max_ms) s_lock_max_ms = ms;
+    }
+#endif
     xSemaphoreGiveRecursive(lvgl_mux); // Release the mutex
 }
 

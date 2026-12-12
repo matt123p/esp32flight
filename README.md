@@ -253,6 +253,26 @@ idf.py -B build-p4-86 -p PORT flash monitor
 
 The first USB flash replaces the ESPHome firmware on the P4. Use `build-p4-86/esp32flight.bin` for subsequent updates through the esp32flight web panel.
 
+#### Updating an existing P4-86
+
+Use a fresh build directory and SDK configuration when switching to the performance defaults. An existing `sdkconfig` can retain the old optimisation level, input interval and partition table.
+
+```sh
+idf.py -B build-p4-86-perf -D IDF_TARGET=esp32p4 -D SDKCONFIG=build-p4-86-perf/sdkconfig.p4-86 -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.board.p4-86" build
+```
+
+Upload **`build-p4-86-perf/esp32flight.bin`** through the web panel. This keeps your Wi-Fi settings, assets and current partition table. The firmware uses two 100-row drawing buffers when memory permits and samples touch every 15 ms. The default eight-second aircraft poll is measured from request start. A slow provider can still overrun a period. Background route and weather lookups can appear after the positions.
+
+The optional 8 MiB persistent map cache uses a new `tiles` partition. App-only updates keep using the RAM cache and the original space-limited asset cache. To enable the separate partition on an existing **32 MB** P4-86, back up the flash first, verify the installed table matches [partitions.csv](partitions.csv), and check that the interval from `0x1000000` through `0x17fffff` is unused. The firmware can format this region on first use. Skip this step if the layout is different or uncertain.
+
+After the app update, the following USB command writes only the [P4-86 partition table](partitions-p4-86.csv) at `0x8000`. Replace `PORT` with the serial port.
+
+```sh
+idf.py -B build-p4-86-perf -p PORT partition-table-flash
+```
+
+Check the serial log for `tile storage: tiles` after opening a map. A full USB flash also writes the asset partition. If the checkout lacks the full airport, flag, logo or map files, add `-D CANFLIGHT_ASSETS_IMAGE=path/to/complete-assets.bin` to the build command to reuse a known-good 0xae0000-byte SPIFFS image. The build checks its size. See the [performance audit and test procedure](docs/P4-86-performance-audit.md) for timing logs and offline tests.
+
 To set or change Wi-Fi over the USB-to-UART port, close any serial monitor and run the command below with your board's port. The script prompts for the network name and hides password entry. Use `--ssid` to supply the network name or `--open` for a network without a password. The board saves the credentials and restarts.
 
 ```sh

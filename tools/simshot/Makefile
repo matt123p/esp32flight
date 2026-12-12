@@ -19,6 +19,7 @@ LVGL_SRC := $(shell find $(LVGL)/src -name '*.c')
 # Device-only modules replaced by platform/ or local equivalents, plus the
 # network-facing ones simshot stubs out.
 CORE_EXCLUDE := main.c lvgl_port.c waveshare_rgb_lcd_port.c tab5_lcd_port.c wifi_mgr.c \
+                jc10_lcd_port.c elecrow10_lcd_port.c p4_86_lcd_port.c p4_86_audio.c serial_wifi.c \
                 mqtt_pub.c settings.c http_util.c
 CORE_SRC := $(filter-out $(addprefix $(ESPF)/main/, $(CORE_EXCLUDE)), \
                          $(wildcard $(ESPF)/main/*.c))
@@ -36,7 +37,15 @@ SIM_SRC := sim_main.c headless_port.c http_stub.c sim_compat.c
 simshot: $(LVGL_SRC) $(CORE_SRC) $(PLAT_SRC) $(SIM_SRC) lv_conf.h sim_tick.h
 	$(CC) $(CFLAGS) $(LVGL_SRC) $(CORE_SRC) $(PLAT_SRC) $(SIM_SRC) -o $@ $(LDLIBS)
 
+# GNU ld wraps only the network/queue boundary for deterministic gesture tests.
+check:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	$(CC) $(CFLAGS) -DSIMSHOT_MAP_TEST $(LVGL_SRC) $(CORE_SRC) $(PLAT_SRC) $(SIM_SRC) \
+	  map_test.c -Wl,--wrap=tilemap_submit_visible,--wrap=tilemap_render \
+	  -o "$$tmp/simshot" $(LDLIBS); \
+	"$$tmp/simshot" --size 720x720 --views 0,1,2,3,4 --out "$(or $(OUT),$$tmp/screen)"
+
 clean:
 	rm -f simshot *.ppm *.png
 
-.PHONY: clean
+.PHONY: clean check

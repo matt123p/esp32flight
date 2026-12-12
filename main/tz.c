@@ -1,4 +1,6 @@
 #include "tz.h"
+#include "metadata_lock.h"
+#include <stdatomic.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,8 +29,8 @@ typedef struct {
 static tz_entry_t s_cache[TZ_CACHE_SIZE];
 static int s_next;
 
-static int s_home_offset;
-static bool s_home_known;
+static atomic_int s_home_offset;
+static atomic_bool s_home_known;
 
 void tz_set_home_offset(int offset_s)
 {
@@ -52,6 +54,7 @@ bool tz_offset_for(const char *key, double lat, double lon, int *offset_s)
     if (key == NULL || key[0] == '\0') {
         return false;
     }
+    metadata_lock();
     for (int i = 0; i < TZ_CACHE_SIZE; i++) {
         if (s_cache[i].used && strcmp(s_cache[i].key, key) == 0) {
             if (esp_timer_get_time() - s_cache[i].fetched_us > TZ_MAX_AGE_US) {
@@ -59,13 +62,15 @@ bool tz_offset_for(const char *key, double lat, double lon, int *offset_s)
                 break;
             }
             *offset_s = s_cache[i].offset_s;
-            return s_cache[i].valid;
+            metadata_unlock();
+            return true;
         }
     }
 
-    tz_entry_t *slot = &s_cache[s_next];
-    s_next = (s_next + 1) % TZ_CACHE_SIZE;
-    memset(slot, 0, sizeof(*slot));
+    metadata_unlock();
+
+    tz_entry_t result = {0};
+    tz_entry_t *slot = &result;
     strlcpy(slot->key, key, sizeof(slot->key));
     slot->used = true;
     slot->fetched_us = esp_timer_get_time();
@@ -90,11 +95,11 @@ bool tz_offset_for(const char *key, double lat, double lon, int *offset_s)
         }
     }
     free(buf);
-    if (!slot->valid) {
-        /* transport failure: forget the slot so the next lookup retries
-         * instead of answering "unknown tz" for the rest of the session */
-        slot->used = false;
-        slot->key[0] = '\0';
+    if (slot->valid) {
+        metadata_lock();
+        s_cache[s_next] = result;
+        s_next = (s_next + 1) % TZ_CACHE_SIZE;
+        metadata_unlock();
     }
     ESP_LOGI(TAG, "%s -> %+d s%s", key, slot->offset_s, slot->valid ? "" : " (failed)");
     *offset_s = slot->offset_s;

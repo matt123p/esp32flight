@@ -10,6 +10,11 @@
 
 void alertlog_append(const char *title, const char *message)
 {
+    alertlog_append_at(time(NULL), title, message);
+}
+
+void alertlog_append_at(time_t when, const char *title, const char *message)
+{
     struct stat st;
     if (stat(ALERTLOG_PATH, &st) == 0 && st.st_size > ALERTLOG_MAX_BYTES) {
         unlink(ALERTLOG_OLD_PATH);
@@ -34,6 +39,6 @@ void alertlog_append(const char *title, const char *message)
             *p = ' ';
         }
     }
-    fprintf(f, "%lld\t%s\t%s\n", (long long)time(NULL), t, m);
+    fprintf(f, "%lld\t%s\t%s\n", (long long)when, t, m);
     fclose(f);
 }

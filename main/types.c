@@ -9,6 +9,8 @@ static const char *TAG = "types";
 
 static char *s_db;      /* whole TSV in PSRAM, sorted, newline-separated */
 static size_t s_len;
+static const char **s_rows;
+static int s_count;
 
 void types_init(void)
 {
@@ -48,6 +50,15 @@ void types_init(void)
             lines++;
         }
     }
+    if (s_len && s_db[s_len - 1] != '\n') lines++;
+    s_rows = heap_caps_malloc(lines * sizeof(*s_rows), MALLOC_CAP_SPIRAM);
+    if (s_rows) {
+        for (const char *p = s_db; p && *p && s_count < lines;) {
+            s_rows[s_count++] = p;
+            p = strchr(p, '\n');
+            if (p) p++;
+        }
+    }
     ESP_LOGI(TAG, "%d aircraft types loaded (%u KB)", lines,
              (unsigned)(s_len / 1024));
 }
@@ -59,6 +70,18 @@ bool types_lookup(const char *icao, char *out, size_t out_size)
     }
     size_t klen = strlen(icao);
     const char *p = s_db;
+    if (s_rows) {
+        int lo = 0, hi = s_count;
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            int cmp = strncmp(s_rows[mid], icao, klen);
+            if (cmp < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == s_count || strncmp(s_rows[lo], icao, klen) ||
+            s_rows[lo][klen] != '\t') return false;
+        p = s_rows[lo];
+    }
     while (p != NULL && *p != '\0') {
         /* DESIGNATOR \t MANUFACTURER Model */
         if (strncmp(p, icao, klen) == 0 && p[klen] == '\t') {

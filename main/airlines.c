@@ -1,3 +1,4 @@
+#include "metadata_lock.h"
 #include "airlines.h"
 
 #include <stdio.h>
@@ -72,15 +73,15 @@ const char *airlines_fetch(const char *icao)
         return cached;
     }
 
-    airline_entry_t *slot = &s_cache[s_next];
-    s_next = (s_next + 1) % AIRLINE_CACHE_SIZE;
+    airline_entry_t result;
+    airline_entry_t *slot = &result;
     memset(slot, 0, sizeof(*slot));
     strlcpy(slot->icao, icao, sizeof(slot->icao));
     slot->used = true;
 
     char *buf = malloc(4096);
     if (buf == NULL) {
-        return slot->name;
+        return NULL;
     }
     char url[80];
     snprintf(url, sizeof(url), "https://api.adsbdb.com/v0/airline/%s", icao);
@@ -105,6 +106,11 @@ const char *airlines_fetch(const char *icao)
         }
     }
     free(buf);
+    metadata_lock();
+    slot = &s_cache[s_next];
+    s_next = (s_next + 1) % AIRLINE_CACHE_SIZE;
+    *slot = result;
+    metadata_unlock();
     ESP_LOGI(TAG, "%s -> \"%s\"", icao, slot->name);
     return slot->name;
 }

@@ -5,6 +5,93 @@
 #include <string.h>
 #include "esp_heap_caps.h"
 
+#if CONFIG_CANFLIGHT_BOARD_WAVESHARE_P4_86
+#include "lvgl_port.h"
+#include "logos.h"
+#include "extra/libs/png/lodepng.h"
+#include <errno.h>
+#include <stdlib.h>
+
+/* ISO codes index permanent descriptors so live images never point at
+ * an evicted PNG. Only the worker performs SPIFFS reads and decoding. */
+static lv_img_dsc_t *s_flags[26 * 26];
+static bool s_absent[26 * 26];
+static uint32_t s_generation;
+
+uint32_t flags_generation(void) { return s_generation; }
+
+int flags_width(const lv_img_dsc_t *dsc)
+{
+    return dsc ? dsc->header.w : 30;
+}
+
+static int flag_index(const char *cc)
+{
+    if (!cc || strlen(cc) != 2) return -1;
+    int a = tolower((unsigned char)cc[0]) - 'a';
+    int b = tolower((unsigned char)cc[1]) - 'a';
+    return (unsigned)a < 26 && (unsigned)b < 26 ? a * 26 + b : -1;
+}
+
+const lv_img_dsc_t *flags_get(const char *cc)
+{
+    int i = flag_index(cc);
+    if (i < 0) return NULL;
+    if (!s_flags[i] && !s_absent[i]) {
+        char key[4] = { 'a' + i / 26, 'a' + i % 26 };
+        logo_fetch_want(key);
+    }
+    return s_flags[i];
+}
+
+void flags_load(const char *cc)
+{
+    int i = flag_index(cc);
+    if (i < 0 || s_flags[i] || s_absent[i]) return;
+    char path[40];
+    snprintf(path, sizeof(path), "/assets/flags/%.2s.png", cc);
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (errno == ENOENT && lvgl_port_lock(-1)) {
+            s_absent[i] = true;
+            lvgl_port_unlock();
+        }
+        return;
+    }
+    uint8_t *png = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
+    size_t len = png ? fread(png, 1, 8192, f) : 0;
+    fclose(f);
+    unsigned w, h;
+    uint8_t *rgba = NULL;
+    if (len < 24 || lodepng_decode32(&rgba, &w, &h, png, len) || !w || !h || w > 128 || h > 128) {
+        free(png);
+        free(rgba);
+        return;
+    }
+    free(png);
+    lv_img_dsc_t *d = heap_caps_calloc(1, sizeof(*d) + w * h * 3, MALLOC_CAP_SPIRAM);
+    if (d) {
+        uint8_t *pixels = (uint8_t *)(d + 1);
+        for (unsigned j = 0; j < w * h; j++) {
+            const uint8_t *p = rgba + j * 4;
+            lv_color_t c = lv_color_make(p[0], p[1], p[2]);
+            memcpy(pixels + 3*j, &c, 2);
+            pixels[3*j + 2] = p[3];
+        }
+        d->header.cf = LV_IMG_CF_TRUE_COLOR_ALPHA;
+        d->header.w = w;
+        d->header.h = h;
+        d->data = pixels;
+        d->data_size = w * h * 3;
+        if (lvgl_port_lock(-1)) {
+            s_flags[i] = d;
+            s_generation++;
+            lvgl_port_unlock();
+        } else free(d);
+    }
+    free(rgba);
+}
+#else
 #define FLAG_CACHE_SIZE 24
 
 typedef struct {
@@ -102,3 +189,5 @@ const lv_img_dsc_t *flags_get(const char *cc)
     e->dsc.data_size = size;
     return &e->dsc;
 }
+
+#endif
